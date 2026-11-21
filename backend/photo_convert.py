@@ -166,18 +166,70 @@ def still_problem(src, fmt, asset_id):
 # Immich extracts a motion clip from a still carrying any of these tags
 # (metadata.service.ts isMotionPhoto and applyMotionPhotos, v3.4.2).
 _MOTION_MARKERS = (b"MicroVideo", b"MotionPhoto")
+# Ultra HDR: the hdrgm XMP namespace, a Container GainMap item, or the ISO
+# 21496-1 signature an MPF gain map image carries.
+_GAIN_MAP_MARKERS = (b"hdrgm", b"GainMap", b"urn:iso:std:iso:ts:21496")
 
 
-def _contains_marker(path):
+def _contains_marker(path, markers=_MOTION_MARKERS):
     """Scan the whole file: a missed marker would upload motion tags beside a real link."""
-    overlap, previous = max(len(m) for m in _MOTION_MARKERS) - 1, b""
+    overlap, previous = max(len(m) for m in markers) - 1, b""
     with open(path, "rb") as fh:
         while chunk := fh.read(1 << 20):
             window = previous + chunk
-            if any(m in window for m in _MOTION_MARKERS):
+            if any(m in window for m in markers):
                 return True
             previous = window[-overlap:]
     return False
+
+
+def _jxl_boxes(path):
+    """Types of a JPEG XL file's boxes, a compressed one by the type it holds.
+    Empty for a bare codestream. Raises ValueError when a box size is invalid."""
+    types = set()
+    with open(path, "rb") as fh:
+        if fh.read(12) != _JXL_CONTAINER:
+            return types
+        while len(header := fh.read(8)) == 8:
+            size, kind, used = int.from_bytes(header[:4], "big"), header[4:], 8
+            if size == 1:  # the real size follows as 64 bits
+                size, used = int.from_bytes(fh.read(8), "big"), 16
+            if kind == b"brob":
+                kind, used = fh.read(4), used + 4
+            types.add(kind)
+            if size == 0:  # runs to the end of the file
+                break
+            if size < used:
+                raise ValueError("Invalid JPEG XL box size")
+            fh.seek(size - used, os.SEEK_CUR)
+    return types
+
+
+def has_gain_map(path, fmt, asset_id):
+    """True for an Ultra HDR photo, None when that can't be checked. Judged from the
+    bytes, so it needs no exiftool and covers every layout."""
+    try:
+        if fmt.lower() != "jxl":
+            return _contains_marker(path, _GAIN_MAP_MARKERS)
+        boxes = _jxl_boxes(path)
+    except (OSError, ValueError):
+        return None
+    if b"jhgm" in boxes:  # JPEG XL's own gain map box
+        return True
+    if b"jbrd" not in boxes:
+        return False
+    # A repacked JPEG: cjxl compresses its tags, so look at the JPEG it restores.
+    jpeg = path + ".jpg"
+    rc, output = _run(["djxl", path, jpeg], asset_id)
+    try:
+        # djxl exits 0 even when it can't restore the JPEG and writes the pixels instead.
+        if rc != 0 or "Reconstructed to JPEG" not in output:
+            return None
+        return _contains_marker(jpeg, _GAIN_MAP_MARKERS)
+    except OSError:
+        return None
+    finally:
+        _remove(jpeg)
 
 
 def motion_trailer(path, asset_id, quick=True):

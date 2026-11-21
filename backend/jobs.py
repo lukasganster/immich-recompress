@@ -1099,6 +1099,13 @@ def process_image_job(env, asset_id, params):
             fmt, width * height / 1e6 if width and height else None, max_mp)
     update_job(asset_id, pixel_path=pixel_path)
 
+    # No tool here carries a gain map into the output, so converting would lose the HDR.
+    gain_map = photo_convert.has_gain_map(src_path, fmt, asset_id)
+    if gain_map is None:
+        return stop_downloaded("skipped", "Could not check this photo for a gain map", "unreadable")
+    if gain_map:
+        return stop_downloaded("skipped", "Ultra HDR photo (gain map) skipped: converting would "
+                               "lose the HDR", "Ultra HDR")
     if pixel_path:
         skip_msg, skip_reason = photo_convert.still_problem(src_path, fmt, asset_id)
         if skip_msg:
