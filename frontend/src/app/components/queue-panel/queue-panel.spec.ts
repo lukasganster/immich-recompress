@@ -163,3 +163,103 @@ describe('Concurrent queue activity', () => {
     expect(store.activeIds()).toEqual(['two']);
   });
 });
+
+describe('review bench pages', () => {
+  let fixture: ComponentFixture<QueuePanelComponent>;
+  let store: StoreService;
+
+  const element = (): HTMLElement => fixture.nativeElement;
+  const cards = () => element().querySelectorAll('[aria-label="Awaiting review"] article').length;
+  const pager = () => element().querySelector('[aria-label="Review pages"]');
+  const next = () => element().querySelector('[aria-label="Next reviews"]') as HTMLButtonElement;
+  const show = async (count: number) => {
+    store.jobs.set(Object.fromEntries(Array.from({ length: count }, (_, i) => [`r${i}`, reviewed(`r${i}`)])));
+    await fixture.whenStable();
+  };
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({
+      imports: [QueuePanelComponent],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    fixture = TestBed.createComponent(QueuePanelComponent);
+    store = TestBed.inject(StoreService);
+  });
+
+  it('shows ten reviews a page while replace all covers every review', async () => {
+    await show(23);
+    expect(cards()).toBe(10);
+    expect(pager()!.textContent).toContain('1 of 3');
+    expect(next().disabled).toBe(false);
+    for (const page of [2, 3]) {
+      next().click();
+      await fixture.whenStable();
+      expect(pager()!.textContent).toContain(`${page} of 3`);
+      expect(element().textContent).toContain('Replace all media (23)');
+    }
+    expect(cards()).toBe(3);
+    expect(next().disabled).toBe(true);
+    expect(fixture.componentInstance.reviewJobs.length).toBe(23);
+  });
+
+  it('enables replace all only once every review was shown', async () => {
+    const http = TestBed.inject(HttpTestingController);
+    const bulk = () => [...element().querySelectorAll('button')]
+      .find(b => b.textContent!.trim().startsWith('Replace all media')) as HTMLButtonElement;
+    await show(11);
+    expect(bulk().disabled).toBe(true);
+    expect(element().textContent).toContain('1 not shown yet');
+    fixture.componentInstance.replaceAll();
+    http.expectNone('/api/confirm-all');
+    next().click();
+    await fixture.whenStable();
+    expect(bulk().disabled).toBe(false);
+    // Another ten land: r11 to r19 on this page, r20 on one not opened yet.
+    await show(21);
+    expect(bulk().disabled).toBe(true);
+    expect(element().textContent).toContain('1 not shown yet');
+    next().click();
+    await fixture.whenStable();
+    bulk().click();
+    fixture.componentInstance.replaceAll();
+    expect(http.expectOne('/api/confirm-all').request.body.ids).toHaveLength(21);
+  });
+
+  it('takes back the first click when a new review arrives, even in view', async () => {
+    await show(2);
+    fixture.componentInstance.confirmingAll.set(true);
+    await show(3);
+    expect(fixture.componentInstance.confirmingAll()).toBe(false);
+    expect(fixture.componentInstance.unseenReviews()).toBe(0);
+  });
+
+  it('forgets a review that left the bench and came back with a new result', async () => {
+    await show(11);
+    next().click();
+    await fixture.whenStable();
+    fixture.componentInstance.goToReviewPage(1);
+    await fixture.whenStable();
+    expect(fixture.componentInstance.unseenReviews()).toBe(0);
+    await show(10);
+    await show(11);
+    expect(fixture.componentInstance.unseenReviews()).toBe(1);
+  });
+
+  it('moves back a page when the last review on it is resolved', async () => {
+    await show(11);
+    next().click();
+    await fixture.whenStable();
+    expect(cards()).toBe(1);
+    const { r10, ...rest } = store.jobs();
+    store.jobs.set({ ...rest, r10: { ...r10, status: 'done' } });
+    await fixture.whenStable();
+    expect(cards()).toBe(10);
+    expect(pager()).toBeNull();
+  });
+
+  it('shows no pager for ten reviews or fewer', async () => {
+    await show(10);
+    expect(cards()).toBe(10);
+    expect(pager()).toBeNull();
+  });
+});
