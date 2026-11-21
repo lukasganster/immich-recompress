@@ -16,6 +16,7 @@ import { StoreService } from '../../services/store.service';
 import { ApiService } from '../../services/api.service';
 import { JobPublic, JobStatus } from '../../models/api.models';
 import { CANCELLABLE, statusLabel, WAITING } from '../../utils/job-status';
+import { replacedSizes, savedBytes, savedPercent } from '../../utils/saved-size';
 
 export const REVIEW_PAGE_SIZE = 10;
 
@@ -146,6 +147,7 @@ export class QueuePanelComponent {
     if (j.media === 'motionphoto') {
       return j.motion_action === 'recompress' ? 'Live Photo motion → recompressed' : 'Live Photo → still';
     }
+    if (j.still_kept) return 'Live Photo motion → recompressed';
     if (j.media === 'image') {
       return j.new_codec === 'JPEG XL' || j.photo_format === 'jxl'
         ? `${from} → JPEG XL · .jxl`
@@ -199,14 +201,11 @@ export class QueuePanelComponent {
     return this.reviewJobs.reduce((total, [, j]) => total + this.savedBytes(j), 0);
   }
 
-  /** Percent of the original reclaimed by a finished encode. */
-  savedPct(j: JobPublic): number {
-    if (!j.old_size || !j.new_size) return 0;
-    return Math.round((1 - j.new_size / j.old_size) * 100);
-  }
+  readonly replacedSizes = replacedSizes;
+  readonly savedBytes = savedBytes;
 
-  savedBytes(j: JobPublic): number {
-    return Math.max(0, (j.old_size ?? 0) - (j.new_size ?? 0));
+  savedPct(j: JobPublic): number {
+    return Math.round(savedPercent(j));
   }
 
   /** A Live Photo whose motion clip is stripped has no recompressed file to
@@ -230,5 +229,9 @@ export class QueuePanelComponent {
    *  thumbnail. Video renders as a <video> so its first frame is the still. */
   outputUrl(id: string): string {
     return this.api.previewUrl(id);
+  }
+
+  motionUrl(id: string): string {
+    return this.api.motionPreviewUrl(id);
   }
 }

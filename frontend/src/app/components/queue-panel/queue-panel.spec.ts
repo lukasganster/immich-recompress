@@ -60,6 +60,37 @@ describe('replace all media', () => {
     expect(review.textContent).toContain('Motion video kept (relinked)');
   });
 
+  it('shows the still and its recompressed video as two parts', async () => {
+    const mb = 1024 * 1024;
+    store.jobs.set({
+      both: { ...reviewed('both'), old_size: 10 * mb, new_size: 6 * mb,
+              video_old_size: 8 * mb, video_new_size: 3 * mb },
+      video: { ...reviewed('video'), old_size: 10 * mb, new_size: 9.8 * mb, still_kept: true,
+               video_old_size: 8 * mb, video_new_size: 3 * mb },
+    });
+    await fixture.whenStable();
+    const text = element().querySelector('[aria-label="Awaiting review"]')!.textContent!;
+    expect(text).toContain('8.0 MB → 3.0 MB');
+    expect(text).toContain('Kept, not smaller');
+    expect(fixture.componentInstance.savedBytes(store.jobs()['both'])).toBe(9 * mb);
+    expect(fixture.componentInstance.savedBytes(store.jobs()['video'])).toBe(5 * mb);
+    expect(fixture.componentInstance.savedPct(store.jobs()['both'])).toBe(50);
+    expect(fixture.componentInstance.savedPct(store.jobs()['video'])).toBe(63);
+  });
+
+  it('plays the recompressed motion video, also when the photo is kept', async () => {
+    const mb = 1024 * 1024;
+    for (const still_kept of [false, true]) {
+      store.jobs.set({ photo: { ...reviewed('photo'), still_kept, video_old_size: 8 * mb, video_new_size: 3 * mb } });
+      await fixture.whenStable();
+      const videos = element().querySelectorAll('video');
+      expect(videos).toHaveLength(1);
+      expect(videos[0].getAttribute('src')).toBe('/api/preview/photo?part=motion');
+      expect(videos[0].controls).toBe(true);
+      expect(element().querySelectorAll('img[src="/api/preview/photo"]')).toHaveLength(still_kept ? 0 : 1);
+    }
+  });
+
   it('counts the reviews and states what they reclaim together', async () => {
     await show('one', 'two', 'three');
     expect(button('Replace all media (3)')).toBeTruthy();

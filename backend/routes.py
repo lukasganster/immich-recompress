@@ -1011,13 +1011,16 @@ def api_discard(asset_id):
             return jsonify({"ok": False, "error": "Nothing to discard"}), 409
         out_path = job.get("_out_path")
         backup_path = job.get("_backup_path")
+        motion_files = (job.get("_motion_out_path"), job.get("_motion_backup_path"))
         job["status"] = "discarded"
         job["log"] = "Discarded – original unchanged"
         job["_out_path"] = None
         job["_backup_path"] = None
+        job["_motion_out_path"] = job["_motion_backup_path"] = None
     cleanup_encoded_file(out_path)
     if backup_path:
         cleanup_temp(backup_path)
+    cleanup_temp(*motion_files)
     scheduler.release_assets(asset_id)
     persist_if_terminal(asset_id)
     emit_job_update(asset_id)
@@ -1027,11 +1030,13 @@ def api_discard(asset_id):
 
 @bp.route("/api/preview/<asset_id>")
 def api_preview(asset_id):
-    """Stream the encoded result of a reviewed/encoded job for in-browser playback."""
+    """Stream the encoded result of a reviewed/encoded job for in-browser playback.
+    `?part=motion` picks the recompressed motion video of a Photos tab job."""
+    motion = request.args.get("part") == "motion"
     with _state_lock:
         job = _jobs.get(asset_id)
-        out_path = job.get("_out_path") if job else None
-        media = job.get("media") if job else "video"
+        out_path = job.get("_motion_out_path" if motion else "_out_path") if job else None
+        media = job.get("media") if job and not motion else "video"
         output_mime = job.get("_output_mime") if job else None
     if not out_path or not os.path.isfile(out_path):
         return Response("Preview unavailable", status=404)

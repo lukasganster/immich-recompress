@@ -136,4 +136,9 @@ export class ApiService {
   previewUrl(id: string): string {
     return `/api/preview/${encodeURIComponent(id)}`;
   }
+
+  /** The recompressed motion video of a Photos tab job. */
+  motionPreviewUrl(id: string): string {
+    return `${this.previewUrl(id)}?part=motion`;
+  }
 }

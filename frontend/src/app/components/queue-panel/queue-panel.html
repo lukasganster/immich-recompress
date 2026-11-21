@@ -45,7 +45,7 @@
         } @else {
           <div class="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
             <div class="min-w-0">
-              <span class="lbl mb-1.5 block">Original</span>
+              <span class="lbl mb-1.5 block">{{ j.still_kept ? 'Photo, kept' : 'Original' }}</span>
               <div class="frame">
                 <img [src]="thumbUrl(id)" alt="" loading="lazy"
                   (error)="$any($event.target).classList.add('hidden')" />
@@ -54,9 +54,12 @@
               <div class="spec"><span>Codec</span><b>{{ (j.codec || '—').toUpperCase() }}</b></div>
             </div>
             <div class="min-w-0">
-              <span class="lbl mb-1.5 block">Recompressed</span>
+              <span class="lbl mb-1.5 block">{{ j.still_kept ? 'Recompressed motion video' : 'Recompressed' }}</span>
               <div class="frame">
-                @if (j.media === 'image') {
+                @if (j.still_kept) {
+                  <video [src]="motionUrl(id)" controls preload="metadata" playsinline
+                    aria-label="Recompressed motion video"></video>
+                } @else if (j.media === 'image') {
                   <img [src]="outputUrl(id)" alt="The recompressed image" loading="lazy"
                     (error)="$any($event.target).classList.add('hidden')" />
                 } @else {
@@ -65,9 +68,21 @@
                     (error)="$any($event.target).classList.add('hidden')"></video>
                 }
               </div>
-              <div class="text-lg font-semibold tracking-tight text-success">{{ humanMB(j.new_size) }}</div>
+              <div class="text-lg font-semibold tracking-tight text-success">{{ humanMB(j.still_kept ? j.video_new_size : j.new_size) }}</div>
               <div class="spec"><span>Format</span><b>{{ formatLabel(j) }}</b></div>
-              @if (j.motion_note) {
+              @if (j.still_kept) {
+                <div class="spec"><span>Photo</span><b>Kept, not smaller</b></div>
+              }
+              @if (j.video_new_size != null) {
+                <div class="spec"><span>Motion video</span>
+                  <b>{{ humanMB(j.video_old_size) }} → {{ humanMB(j.video_new_size) }}</b></div>
+                @if (!j.still_kept) {
+                  <div class="frame mt-2">
+                    <video [src]="motionUrl(id)" controls preload="metadata" playsinline
+                      aria-label="Recompressed motion video"></video>
+                  </div>
+                }
+              } @else if (j.motion_note) {
                 <div class="spec"><span>Motion</span><b>{{ j.motion_note }}</b></div>
               }
             </div>
@@ -231,9 +246,9 @@
             <div class="truncate">{{ j.name || id }}</div>
             @if (saved) {
               <div class="flex items-center gap-1 text-xs text-muted">
-                <span>{{ humanMB(j.old_size) }}</span>
+                <span>{{ humanMB(replacedSizes(j).before) }}</span>
                 <app-icon [path]="mdiArrowRight" [size]="12" />
-                <span>{{ humanMB(j.new_size) }}</span>
+                <span>{{ humanMB(replacedSizes(j).after) }}</span>
                 <span class="ml-1 font-semibold text-success">−{{ savedPct(j) }}%</span>
               </div>
             }

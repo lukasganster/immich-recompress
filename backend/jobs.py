@@ -93,6 +93,12 @@ def new_job(asset_id, params):
         "photo_jpeg_chroma": params.get("photo_jpeg_chroma", "source"),
         "pixel_path": None,
         "motion_note": None,
+        "still_kept": False,
+        "video_old_size": None,
+        "video_new_size": None,
+        "_video_note": None,
+        "_motion_out_path": None,
+        "_motion_backup_path": None,
         "compress_raw": params.get("compress_raw", False),
         "preset": params.get("preset", "medium"),
         "threads": params.get("threads"),
@@ -394,6 +400,9 @@ def _replace_error(asset_id, name, codec, old_size, new_size, savings, log, out_
     append_csv_log([utcnow_iso(), asset_id, name, codec or "",
                     old_size, new_size, savings, "error"])
     cleanup_encoded_file(out_path)
+    with _state_lock:
+        motion_out = (_jobs.get(asset_id) or {}).get("_motion_out_path")
+    cleanup_temp(motion_out)
     persist_if_terminal(asset_id)
     broadcast_queue_update()
     return False
@@ -506,7 +515,16 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
     """
     with _state_lock:
         job = dict(_jobs.get(asset_id) or {})
+    motion_out = job.get("_motion_out_path") if job.get("media") == "image" else None
     video_id, keep_motion, motion_note = None, False, ""
+    if motion_out and job.get("still_kept"):
+        # The still didn't save enough: repoint it to the new clip, as the Live
+        # Photos tab does. Immich runs no unlink guard when a link moves to another clip.
+        video_id = job.get("_video_id")
+        video_old, video_new = job.get("video_old_size") or 0, job.get("video_new_size") or 0
+        return do_recompress_motion(env, asset_id, video_id, motion_out,
+                                    job.get("_video_name") or f"{video_id}.mp4",
+                                    video_old, video_new, video_old - video_new)
     if job.get("media") == "image":
         video_id = job.get("_video_id")
         error = _motion_link_error(env, asset_id, video_id)
@@ -577,14 +595,29 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
                               "Capture metadata update failed – new asset created, original kept",
                               out_path)
 
+    link_to, uploaded = video_id, [new_id]
+    if motion_out:
+        update_job(asset_id, log="Uploading compressed motion video…")
+        emit_job_update(asset_id)
+        link_to, error = _upload_hidden_video(env, asset_id, motion_out,
+                                              job.get("_video_name") or f"{video_id}.mp4",
+                                              video_id)
+        update_job(asset_id, new_id=new_id)
+        if not link_to:
+            return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                                  f"Motion video: {error}; {_trash_uploads(env, new_id)}, "
+                                  "original kept", out_path)
+        uploaded.append(link_to)
+        motion_note = ". Motion video recompressed and relinked"
+
     if video_id and keep_motion:
         update_job(asset_id, log="Linking the motion video to the new photo…")
         emit_job_update(asset_id)
-        if not set_live_photo_link(env, new_id, video_id):
-            # Nothing is trashed yet; take the new upload back out of the timeline.
+        if not set_live_photo_link(env, new_id, link_to):
+            # Nothing is trashed yet; take the new uploads back out of the timeline.
             return _replace_error(asset_id, name, codec, old_size, new_size, savings,
                                   "Could not link the motion video – "
-                                  f"{_trash_uploads(env, new_id)}, original kept", out_path)
+                                  f"{_trash_uploads(env, *uploaded)}, original kept", out_path)
 
     update_job(asset_id, log="Moving original to trash…")
     emit_job_update(asset_id)
@@ -594,15 +627,18 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
     if tag_id:
         _drop_tag_scans()  # again, for a scan that ran before the original was gone
 
-    if video_id and not keep_motion:
-        update_job(asset_id, log="Moving motion video to trash…")
+    if video_id and (not keep_motion or motion_out):
+        update_job(asset_id, log="Moving the old motion video to trash…")
         emit_job_update(asset_id)
         if not trash_asset(env, video_id):
             return _replace_error(asset_id, name, codec, old_size, new_size, savings,
-                                  "Replaced, but the motion video could not be deleted", out_path)
+                                  "Replaced, but the old motion video could not be deleted",
+                                  out_path)
 
     # Before "done": a finished job can be cleared, which would lose the path.
     discard_backup(asset_id)
+    if motion_out:
+        cleanup_temp(motion_out, job.get("_motion_backup_path"))
     update_job(asset_id, status="done",
                log="Done – new asset created, original in trash" + motion_note)
     emit_job_update(asset_id)
@@ -647,6 +683,25 @@ def do_strip_motion(env, image_id, video_id, name, video_size):
     return True
 
 
+def _upload_hidden_video(env, job_id, out_path, video_name, old_video_id):
+    """Upload a recompressed motion clip as a hidden asset dated like the old one.
+    Returns (new_id, "") or (None, error)."""
+    meta = get_asset_meta(env, old_video_id)
+    new_id, status = upload_new_asset(env, out_path, video_name,
+                                      meta.get("fileCreatedAt"),
+                                      meta.get("fileModifiedAt"), "video/mp4")
+    if not new_id:
+        return None, f"Upload failed: {status}"
+    if status not in ("created", None):
+        return None, f"Upload detected as '{status}' – nothing changed"
+    update_job(job_id, new_id=new_id)
+    # Keep the motion video off the main timeline before changing the original.
+    if not update_asset(env, new_id, visibility="hidden"):
+        return None, (f"Could not hide uploaded video {new_id}; original kept. "
+                      "Uploaded clip needs manual cleanup")
+    return new_id, ""
+
+
 def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
                          old_size, new_size, savings):
     """Replace a Live/motion photo's video with a recompressed one: upload the
@@ -662,24 +717,10 @@ def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
         return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
                               error, out_path)
 
-    meta = get_asset_meta(env, old_video_id)
-    new_id, status = upload_new_asset(env, out_path, video_name,
-                                      meta.get("fileCreatedAt"),
-                                      meta.get("fileModifiedAt"), "video/mp4")
+    new_id, error = _upload_hidden_video(env, image_id, out_path, video_name, old_video_id)
     if not new_id:
         return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
-                              f"Upload failed: {status}", out_path)
-    if status not in ("created", None):
-        return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
-                              f"Upload detected as '{status}' – nothing changed", out_path)
-
-    update_job(image_id, new_id=new_id)
-
-    # Keep the motion video off the main timeline before changing the original.
-    if not update_asset(env, new_id, visibility="hidden"):
-        return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
-                              f"Could not hide uploaded video {new_id}; original kept. "
-                              "Uploaded clip needs manual cleanup", out_path)
+                              error, out_path)
 
     update_job(image_id, log="Linking new motion video…")
     emit_job_update(image_id)
@@ -987,6 +1028,35 @@ def _encode_photo(asset_id, params, fmt, src, out_path, old_size, pixel_path, ha
     return ok, used_q
 
 
+def _recompress_linked_video(env, asset_id, video_id, params, out_path, backup_dir):
+    """Re-encode a still's linked motion video and check it against Min. Savings.
+
+    Returns (out_path, backup_path, old_size, new_size, note). When the video is
+    kept, its files are gone, the first two and new_size are None and note says why."""
+    detail = params["_motion_detail"]
+    name = detail.get("originalFileName") or f"{video_id}.mov"
+    old_size, new_size, note = _asset_size(detail), None, None
+    ok, log, backup_path = _encode_motion_video(
+        env, asset_id, video_id, name, old_size, params, out_path,
+        os.path.join(backup_dir, secure_filename(f"{asset_id}_motion_{name}"))
+        if params.get("replace", True) else None)
+    if ok:
+        new_size = os.path.getsize(out_path)
+        saved = old_size - new_size
+        pct = (saved / old_size * 100.0) if old_size else 0.0
+        min_savings = params.get("min_savings", 10)
+        if saved <= 0 or pct < float(min_savings):
+            note = f"Motion video kept, not smaller: {savings_shortfall(saved, pct, min_savings)[0]}"
+    else:
+        note = f"Motion video kept: {log}"
+    if note:
+        cleanup_temp(out_path, backup_path)
+        out_path, backup_path, new_size = None, None, None
+    update_job(asset_id, video_old_size=old_size, video_new_size=new_size,
+               _video_note=note, _video_name=name)
+    return out_path, backup_path, old_size, new_size, note
+
+
 def process_image_job(env, asset_id, params):
     """Download, recompress to JPEG or JPEG XL, and optionally replace."""
     name = params.get("name") or asset_id
@@ -1169,9 +1239,29 @@ def process_image_job(env, asset_id, params):
     savings = old_size - new_size
     savings_pct = (savings / old_size * 100.0) if old_size else 0.0
     min_savings = params.get("min_savings", 10)
+    still_ok = savings > 0 and savings_pct >= float(min_savings)
 
-    if savings <= 0 or savings_pct < float(min_savings):
+    # With Recompress, the linked motion video is re-encoded too. Each part is
+    # checked on its own, so a video that grows never rides along with the still.
+    motion_out, video_backup, video_old, video_new, video_note = None, None, 0, None, None
+    if video_id and params.get("motion_action") == "recompress" and params.get("_motion_detail"):
+        motion_out, video_backup, video_old, video_new, video_note = _recompress_linked_video(
+            env, asset_id, video_id, params,
+            os.path.join(WORK_DIR, f"{asset_id}_motion_out.mp4"), backup_dir)
+        if is_cancelled(asset_id):
+            update_job(asset_id, status="cancelled", log="Cancelled")
+            emit_job_update(asset_id)
+            append_csv_log([utcnow_iso(), asset_id, name, src_fmt, old_size, None, None,
+                            "cancelled"])
+            cleanup_temp(src_path, motion_out, video_backup)
+            cleanup_encoded_file(out_path)
+            return
+        motion_note = video_note or motion_note
+
+    if not still_ok and not motion_out:
         log, skip_reason = savings_shortfall(savings, savings_pct, min_savings)
+        if video_note:
+            log = f"Photo: {log}. {video_note}"
         update_job(asset_id, status="skipped", new_size=new_size,
                    savings=max(savings, 0), savings_human=human_size(max(savings, 0)),
                    log=log, skip_reason=skip_reason)
@@ -1182,10 +1272,18 @@ def process_image_job(env, asset_id, params):
         cleanup_encoded_file(out_path)
         return
 
+    still_kept = not still_ok
+    if still_kept:
+        # Only the video is replaced, the way the Live Photos tab does it.
+        cleanup_encoded_file(out_path)
+        out_path = None
+        motion_note = "Photo kept, not smaller; motion video recompressed"
+    total = (0 if still_kept else savings) + ((video_old - video_new) if motion_out else 0)
     update_job(asset_id, status="encoded", progress=100.0, new_size=new_size,
-               savings=savings, savings_human=human_size(savings),
+               savings=total, savings_human=human_size(total),
                new_codec=output_codec, _output_mime=output_mime,
-               _upload_name=upload_name,
+               _upload_name=upload_name, still_kept=still_kept, motion_note=motion_note,
+               _motion_out_path=motion_out,
                log=(f"Compressed: {savings_pct:.0f}% saved ({used_q})" if is_jxl else
                     f"Compressed: {savings_pct:.0f}% saved (target ~{float(target_savings):.0f}%, {used_q})")
                + (f". {motion_note}" if motion_note else ""))
@@ -1193,23 +1291,28 @@ def process_image_job(env, asset_id, params):
 
     if not replace:
         update_job(asset_id, status="encoded", _out_path=out_path,
-                   log=f"Compressed, saved to {out_path}")
+                   log=f"Compressed, saved to {out_path or motion_out}")
         emit_job_update(asset_id)
         append_csv_log([utcnow_iso(), asset_id, name, src_fmt,
-                        old_size, new_size, savings, "encoded"])
+                        old_size, new_size, total, "encoded"])
         cleanup_temp(src_path)
         return
 
-    # secure_filename keeps the original name readable while stripping path
-    # separators and ".." so a crafted asset name cannot escape backup_dir.
-    backup_path = os.path.join(backup_dir, secure_filename(f"{asset_id}_{name}"))
-    try:
-        shutil.copy2(src_path, backup_path)
-    except OSError:
-        cleanup_temp(backup_path)
-        backup_path = None
-    cleanup_temp(src_path)
-    record_backup(asset_id, backup_path)
+    if still_kept:
+        cleanup_temp(src_path)
+        record_backup(asset_id, video_backup)
+    else:
+        # secure_filename keeps the original name readable while stripping path
+        # separators and ".." so a crafted asset name cannot escape backup_dir.
+        backup_path = os.path.join(backup_dir, secure_filename(f"{asset_id}_{name}"))
+        try:
+            shutil.copy2(src_path, backup_path)
+        except OSError:
+            cleanup_temp(backup_path)
+            backup_path = None
+        cleanup_temp(src_path)
+        record_backup(asset_id, backup_path)
+        update_job(asset_id, _motion_backup_path=video_backup)
 
     if confirm:
         update_job(asset_id, status="review", _out_path=out_path,
@@ -1220,6 +1323,46 @@ def process_image_job(env, asset_id, params):
 
     do_replace(env, asset_id, upload_name, out_path, old_size, new_size,
                savings, src_fmt, mime=output_mime, tag_name=params.get("tag_name", ""))
+
+
+def _encode_motion_video(env, asset_id, video_id, video_name, video_size, params, out_path,
+                        backup_path):
+    """Download a Live Photo's video, copy it to `backup_path` (None skips the
+    backup) and re-encode it with the Video settings. On failure every file it
+    wrote is removed. Returns (ok, error_log, backup_path)."""
+    vext = os.path.splitext(video_name)[1] or ".mov"
+    src_path = os.path.join(WORK_DIR, f"{asset_id}_motion_src{vext}")
+    update_job(asset_id, log="Downloading motion video…")
+    emit_job_update(asset_id)
+    ok, reason = _download_for_job(env, asset_id, video_id, src_path, video_size,
+                                   label="Downloading motion video")
+    if not ok:
+        cleanup_temp(src_path)
+        return False, ("Cancelled" if reason == "cancelled"
+                       else f"Motion video download failed: {reason}"), None
+    if backup_path:
+        try:
+            shutil.copy2(src_path, backup_path)
+        except OSError:
+            cleanup_temp(backup_path)
+            backup_path = None
+    _, src_duration = ffprobe_info(src_path)
+    # Nothing to kill yet: a cancel during the backup or probe is only seen here.
+    if is_cancelled(asset_id):
+        cleanup_temp(src_path, backup_path)
+        return False, "Cancelled", None
+    update_job(asset_id, status="encoding", progress=0.0, log="Compressing motion video")
+    emit_job_update(asset_id)
+    cmd = build_handbrake_cmd(src_path, out_path, params.get("encoder", "x265"),
+                              params.get("quality", 24), params.get("preset", "medium"),
+                              params.get("resolution", "original"), params.get("threads"))
+    ok = run_handbrake(cmd, asset_id, src_duration)
+    cancelled = is_cancelled(asset_id)
+    cleanup_temp(src_path)
+    if cancelled or not ok or not os.path.isfile(out_path):
+        cleanup_temp(out_path, backup_path)
+        return False, "Cancelled" if cancelled else "HandBrake error", None
+    return True, "", backup_path
 
 
 def _end_motion_job(asset_id, name, video_size, status, log, *temp_paths):
@@ -1299,49 +1442,19 @@ def process_motionphoto_job(env, asset_id, params):
         return
 
     if motion_action == "recompress":
-        vext = os.path.splitext(video_name)[1] or ".mov"
-        src_path = os.path.join(WORK_DIR, f"{asset_id}_motion_src{vext}")
         out_path = os.path.join(WORK_DIR, f"{asset_id}_out.mp4")
-        update_job(asset_id, log="Downloading motion video…")
-        emit_job_update(asset_id)
-        ok, reason = _download_for_job(env, asset_id, video_id, src_path, video_size,
-                                       label="Downloading motion video")
+        ok, log, backup_path = _encode_motion_video(
+            env, asset_id, video_id, video_name, video_size, params, out_path,
+            os.path.join(backup_dir, f"{video_id}_{video_name}"))
         if not ok:
-            _stop_motion_download(asset_id, name, video_size, reason, src_path)
-            return
-
-        backup_path = os.path.join(backup_dir, f"{video_id}_{video_name}")
-        try:
-            shutil.copy2(src_path, backup_path)
-        except OSError:
-            cleanup_temp(backup_path)
-            backup_path = None
-
-        _, src_duration = ffprobe_info(src_path)
-        # Nothing to kill yet: a cancel during the backup or probe is only seen here.
-        if is_cancelled(asset_id):
-            _end_motion_job(asset_id, name, video_size, "cancelled", "Cancelled",
-                            src_path, backup_path)
-            return
-        update_job(asset_id, status="encoding", progress=0.0, log="Compressing motion video")
-        emit_job_update(asset_id)
-        cmd = build_handbrake_cmd(src_path, out_path, params.get("encoder", "x265"),
-                                  params.get("quality", 24), params.get("preset", "medium"),
-                                  params.get("resolution", "original"), params.get("threads"))
-        ok = run_handbrake(cmd, asset_id, src_duration)
-        cancelled = is_cancelled(asset_id)
-        if cancelled or not ok or not os.path.isfile(out_path):
             _end_motion_job(asset_id, name, video_size,
-                            "cancelled" if cancelled else "error",
-                            "Cancelled" if cancelled else "HandBrake error",
-                            src_path, out_path, backup_path)
+                            "cancelled" if is_cancelled(asset_id) else "error", log)
             return
 
         new_size = os.path.getsize(out_path)
         savings = video_size - new_size
         savings_pct = (savings / video_size * 100.0) if video_size else 0.0
         min_savings = params.get("min_savings", 10)
-        cleanup_temp(src_path)
         if savings_pct < float(min_savings):
             log, skip_reason = savings_shortfall(savings, savings_pct, min_savings)
             update_job(asset_id, status="skipped", new_size=new_size,
@@ -1642,7 +1755,8 @@ def _png_scratch_size(params: dict, detail: dict, size: int) -> int:
 
 
 def _disk_needs(
-    asset_id: str, params: dict, detail: dict, size: int, backup_dir: str
+    asset_id: str, params: dict, detail: dict, size: int, backup_dir: str,
+    motion_size: int = 0,
 ) -> tuple[scheduler.DiskNeed, ...]:
     """What a job may still write. Work files are named after the job id; a
     Live Photo's motion backup is named after its linked video id."""
@@ -1669,7 +1783,10 @@ def _disk_needs(
         name_ext = os.path.splitext(params.get("name") or "")[1].lstrip(".").lower()
         if name_ext in JPEG_PHOTO_EXTS:
             work_size += size  # a motion photo's still, cut from its clip
-    backup = (scheduler.DiskNeed(backup_dir, size, work_prefix),) if replace else ()
+        # With Recompress, the linked video is downloaded, encoded and backed up too.
+        work_size += motion_size * 2
+    backup_size = size + (motion_size if params.get("media") == "image" else 0)
+    backup = (scheduler.DiskNeed(backup_dir, backup_size, work_prefix),) if replace else ()
     return (scheduler.DiskNeed(WORK_DIR, work_size, work_prefix),) + backup
 
 
@@ -1711,8 +1828,13 @@ def _prepare_job(asset_id: str) -> scheduler.PreparedWork:
             return scheduler.PreparedWork(run=skip_image, assets=frozenset(assets))
         video_id = detail.get("livePhotoVideoId")
         if video_id and not params.get("download_only"):
-            # Replacing the still relinks or trashes its clip, so own it too.
+            # Replacing the still relinks, re-encodes or trashes its clip, so own it too.
             assets.add(video_id)
+        if (video_id and params.get("motion_action") == "recompress"
+                and not params.get("download_only")):
+            motion = fetch_asset(env, video_id)
+            if motion.get("isTrashed"):
+                raise RuntimeError("Motion video is in the Immich trash. Refresh the selection.")
     elif params.get("media") != "motionphoto" and not params.get("download_only"):
         skip_codecs = [
             codec.strip().lower()
@@ -1729,7 +1851,8 @@ def _prepare_job(asset_id: str) -> scheduler.PreparedWork:
     os.makedirs(WORK_DIR, exist_ok=True)
     backup_dir = params.get("backup_dir") or BACKUP_DIR
     os.makedirs(backup_dir, exist_ok=True)
-    disk = _disk_needs(asset_id, params, detail, size, backup_dir)
+    disk = _disk_needs(asset_id, params, detail, size, backup_dir,
+                       _asset_size(motion) if params.get("media") == "image" else 0)
     update_job(
         asset_id,
         _key_idx=resolved_idx,
