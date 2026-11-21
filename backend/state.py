@@ -5,6 +5,7 @@ Shared containers are mutated in place so all modules observe the same state.
 `_scheduler.condition` protects task admission, asset claims and disk budgets;
 _state_lock protects job records. Scheduler callbacks run outside its condition.
 """
+import subprocess
 import threading
 from itertools import count
 from uuid import uuid4
@@ -92,3 +93,26 @@ def is_cancelled(asset_id):
     with _state_lock:
         job = _jobs.get(asset_id)
         return bool(job and job.get("_cancel"))
+
+
+def run_killable(cmd, asset_id, timeout=300, stderr=subprocess.STDOUT):
+    """Run a command registered so cancel can kill it.
+    Returns (returncode, output), with stderr merged into the output by default."""
+    if is_cancelled(asset_id):
+        return 1, "Cancelled"
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr, text=True)
+    except (OSError, ValueError) as exc:
+        return 1, str(exc)
+    register_proc(asset_id, proc)
+    if is_cancelled(asset_id):
+        proc.kill()
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        out = (out or "") + "\nTimeout"
+    finally:
+        unregister_proc(asset_id)
+    return proc.returncode, out or ""

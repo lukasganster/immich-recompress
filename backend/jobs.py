@@ -29,13 +29,14 @@ from backend.state import (
     _tagging,
     is_cancelled,
     register_proc,
+    run_killable,
     unregister_proc,
 )
 from backend.db import db_load_jobs, db_save_job
-from backend import scheduler, statuses
+from backend import photo_convert, scheduler, statuses
 from backend.media import (
     append_csv_log, build_cjxl_cmd, build_ffmpeg_image_cmd, build_handbrake_cmd,
-    ffprobe_info, has_free_space, image_preview_path,
+    ffprobe_info, has_free_space, image_preview_path, jpeg_pix_fmt, probe_image,
 )
 from backend.immich_api import (
     asset_codec, capture_metadata_fields, copy_asset_metadata, copy_asset_tags, download_original,
@@ -88,6 +89,9 @@ def new_job(asset_id, params):
         "photo_format": params.get("photo_format", "jpeg"),
         "photo_jxl_distance": params.get("photo_jxl_distance", 0),
         "photo_jxl_effort": params.get("photo_jxl_effort", 7),
+        "photo_max_mp": params.get("photo_max_mp"),
+        "photo_jpeg_chroma": params.get("photo_jpeg_chroma", "source"),
+        "pixel_path": None,
         "compress_raw": params.get("compress_raw", False),
         "preset": params.get("preset", "medium"),
         "threads": params.get("threads"),
@@ -656,7 +660,7 @@ def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
                               "Linked, but old video could not be deleted", out_path)
 
     discard_backup(image_id)
-    update_job(image_id, status="done", new_size=new_size, savings=savings,
+    update_job(image_id, status="done", old_size=old_size, new_size=new_size, savings=savings,
                savings_human=human_size(savings),
                log="Done – motion video recompressed, photo unchanged")
     emit_job_update(image_id)
@@ -712,34 +716,10 @@ def _inject_jpeg_exif(path, exif_segment):
         return False
 
 
-def _run_killable(cmd, asset_id, timeout=300):
-    """Run a command via Popen, registered so cancel can kill it.
-    Returns (returncode, combined_output)."""
-    if is_cancelled(asset_id):
-        return 1, "Cancelled"
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-    except (OSError, ValueError) as exc:
-        return 1, str(exc)
-    register_proc(asset_id, proc)
-    if is_cancelled(asset_id):
-        proc.kill()
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        out, _ = proc.communicate()
-        out = (out or "") + "\nTimeout"
-    finally:
-        unregister_proc(asset_id)
-    return proc.returncode, out or ""
-
-
-def _encode_ffmpeg_image(src, out, level, asset_id):
+def _encode_ffmpeg_image(src, out, level, asset_id, pix_fmt="yuvj420p"):
     """Encode JPEG with ffmpeg at -q:v `level` (2..31, higher = smaller).
     Returns (ok, err_text)."""
-    rc, output = _run_killable(build_ffmpeg_image_cmd(src, out, level), asset_id)
+    rc, output = run_killable(build_ffmpeg_image_cmd(src, out, level, pix_fmt), asset_id)
     if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
         tail = [ln for ln in output.splitlines() if ln.strip()]
         return False, (tail[-1] if tail else "ffmpeg failed")
@@ -750,7 +730,7 @@ def _encode_sips_image(src, out, level, asset_id):
     """Encode JPEG with macOS `sips` at quality `level` (0..100, lower = smaller).
     Uses Apple's ImageIO, which reads JPEGs ffmpeg's mjpeg decoder rejects
     (e.g. Samsung panoramas) and preserves EXIF. Returns (ok, err_text)."""
-    rc, output = _run_killable(
+    rc, output = run_killable(
         ["sips", "-s", "format", "jpeg", "-s", "formatOptions", str(level),
          src, "--out", out], asset_id)
     if rc != 0 or not os.path.isfile(out) or os.path.getsize(out) == 0:
@@ -791,7 +771,7 @@ def _search_target_level(encode, levels, probe, target_size, asset_id, label, ma
     return (best if best is not None else len(levels) - 1), ""
 
 
-def compress_image_to_target(src, out, old_size, target_pct, asset_id):
+def compress_image_to_target(src, out, old_size, target_pct, asset_id, pix_fmt="yuvj420p"):
     """Compress a JPEG so its size shrinks by roughly `target_pct` percent.
 
     Tries ffmpeg first (cross-platform); if ffmpeg can't decode the file, falls
@@ -821,7 +801,8 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id):
     attempts = []
     if have_ffmpeg:
         attempts.append(("ffmpeg", _FFMPEG_LEVELS,
-                         lambda lvl, dst: _encode_ffmpeg_image(src, dst, lvl, asset_id), True))
+                         lambda lvl, dst: _encode_ffmpeg_image(src, dst, lvl, asset_id, pix_fmt),
+                         True))
     if have_sips:
         attempts.append(("sips", _SIPS_LEVELS,
                          lambda lvl, dst: _encode_sips_image(src, dst, lvl, asset_id), False))
@@ -856,23 +837,27 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id):
     return False, None, 0.0
 
 
-def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0, effort=7):
-    """Encode JPEG to JPEG XL, optionally rendering the result for review."""
+def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0, effort=7,
+                      pixels=False):
+    """Encode JPEG, or a decoded PNG when `pixels` is set, to JPEG XL,
+    optionally rendering the result for review."""
     # cjxl ignores --lossless_jpeg for non-JPEG input and defaults to a lossy
     # pixel encode. Check the actual file before promising JPEG reconstruction.
     try:
         with open(src, "rb") as source:
-            if source.read(2) != b"\xff\xd8":
+            if not pixels and source.read(2) != b"\xff\xd8":
                 return False, "JPEG XL requires JPEG file contents"
     except OSError as exc:
         return False, str(exc)
     # High effort can take many minutes on a large photo. Like HandBrake, cjxl
     # has no time limit and stops when the job is cancelled.
     commands = [(build_cjxl_cmd(src, out, threads, distance=distance, effort=effort), None)]
+    if pixels:
+        commands[0][0].append("--container=1")  # exiftool only writes into a boxed file
     if preview:
         commands.append((["djxl", out, image_preview_path(out)], 300))
     for cmd, timeout in commands:
-        rc, output = _run_killable(cmd, asset_id, timeout=timeout)
+        rc, output = run_killable(cmd, asset_id, timeout=timeout)
         if rc != 0 or is_cancelled(asset_id):
             tail = [line for line in output.splitlines() if line.strip()]
             # Killed from outside, usually by the kernel when memory runs out. The
@@ -891,21 +876,55 @@ def _image_skip_reason(src_fmt: str, params: dict) -> tuple[str, str]:
         return "", ""
     fmt = src_fmt.lower()
     photo_format = params.get("photo_format", "jpeg")
-    is_raw = fmt in RAW_PHOTO_EXTS
     if photo_format not in ("jpeg", "jxl"):
         return "Unsupported photo output format", "bad format"
-    if photo_format == "jxl":
-        if fmt not in JPEG_PHOTO_EXTS:
-            return f"{src_fmt}: JPEG XL requires a JPEG original", "not JPEG"
-        if not (shutil.which("cjxl") and shutil.which("djxl")):
-            return "JPEG XL requires cjxl and djxl (install libjxl-tools)", "no cjxl"
-    if is_raw and not params.get("compress_raw", False):
+    if photo_format == "jxl" and not (shutil.which("cjxl") and shutil.which("djxl")):
+        return "JPEG XL requires cjxl and djxl (install libjxl-tools)", "no cjxl"
+    if fmt in RAW_PHOTO_EXTS and not params.get("compress_raw", False):
         return f"{src_fmt}: RAW is not compressed (enable it in settings)", "RAW off"
-    if is_raw and not shutil.which("sips"):
-        return f"{src_fmt}: RAW compression requires 'sips' (macOS only)", "no sips"
-    if not is_raw and fmt not in JPEG_PHOTO_EXTS:
-        return f"{src_fmt}: only JPEG is compressed (no format conversion)", "not JPEG"
+    if photo_convert.needs_pixel_path(fmt, None, params.get("photo_max_mp")):
+        if not photo_convert.decoder_for(fmt):
+            return f"{src_fmt}: no decoder for this format", "no decoder"
+        if not shutil.which("exiftool"):
+            return ("Converting photos requires exiftool (install libimage-exiftool-perl)",
+                    "no exiftool")
     return "", ""
+
+
+def _encode_photo(asset_id, params, fmt, src, out_path, old_size, pixel_path):
+    """Encode one still to out_path, through a decoded PNG when `pixel_path` is set,
+    and log any failure on the job. Returns (ok, JPEG quality label or None)."""
+    is_jxl = params.get("photo_format", "jpeg") == "jxl"
+    preview = params.get("confirm", True) or not params.get("replace", True)
+    ok, used_q, encode_src = True, None, src
+    decoded_path = os.path.join(WORK_DIR, f"{asset_id}_decoded.png")
+    if pixel_path:
+        encode_src = decoded_path
+        ok, err = photo_convert.decode_to_png(src, fmt, decoded_path,
+                                              params.get("photo_max_mp") or None, asset_id)
+        if ok and not is_jxl and photo_convert.has_transparency(decoded_path, asset_id):
+            ok, err = False, "JPEG cannot keep the transparency of this photo"
+        if not ok:
+            update_job(asset_id, log=f"Decode: {err}")
+    if ok and is_jxl:
+        ok, err = _encode_jxl_image(
+            encode_src, out_path, asset_id, params.get("threads"), preview=preview,
+            distance=params.get("photo_jxl_distance", 0),
+            effort=params.get("photo_jxl_effort", 7), pixels=pixel_path)
+        if not ok:
+            update_job(asset_id, log=f"JPEG XL: {err}")
+    elif ok:
+        # Probe the original: the decoded PNG is RGB and would always read as 4:4:4.
+        pix_fmt = jpeg_pix_fmt(src, params.get("photo_jpeg_chroma", "source"), asset_id)
+        ok, used_q, _ = compress_image_to_target(
+            encode_src, out_path, old_size, params.get("photo_target_savings", 40),
+            asset_id, pix_fmt)
+    if ok and pixel_path:
+        ok, err = photo_convert.copy_metadata(src, out_path, asset_id)
+        if not ok:
+            update_job(asset_id, log=f"Metadata: {err}")
+    cleanup_temp(decoded_path)
+    return ok, used_q
 
 
 def process_image_job(env, asset_id, params):
@@ -933,9 +952,10 @@ def process_image_job(env, asset_id, params):
     out_path = os.path.join(WORK_DIR, f"{asset_id}_out{output_ext}")
 
     fmt = src_fmt.lower()
-    is_raw = fmt in RAW_PHOTO_EXTS
+    max_mp = params.get("photo_max_mp") or None
     # Format conversions need the output extension in the uploaded filename.
-    upload_name = (os.path.splitext(name)[0] + output_ext) if is_raw or is_jxl else name
+    upload_name = (os.path.splitext(name)[0] + output_ext
+                   if is_jxl or fmt not in JPEG_PHOTO_EXTS else name)
 
     skip_msg, skip_reason = _image_skip_reason(src_fmt, params)
     if skip_msg:
@@ -990,23 +1010,50 @@ def process_image_job(env, asset_id, params):
                         old_size, None, None, "downloaded"])
         return
 
+    def stop_downloaded(status, log, reason=None):
+        # A probe killed by Cancel looks like an unreadable file, so check that first.
+        if is_cancelled(asset_id):
+            status, log, reason = "cancelled", "Cancelled", None
+        update_job(asset_id, status=status, log=log, skip_reason=reason)
+        emit_job_update(asset_id)
+        append_csv_log([utcnow_iso(), asset_id, name, src_fmt, old_size, None, None, status])
+        broadcast_queue_update()
+        cleanup_temp(src_path)
+
+    real_fmt = photo_convert.real_format(src_path, fmt)
+    if not real_fmt:
+        return stop_downloaded("skipped", f"This {src_fmt} file does not contain a supported "
+                               "photo format", "unsupported contents")
+    if real_fmt != fmt:
+        # Named like one format, but it is another: treat it as what it is.
+        fmt, src_fmt = real_fmt, real_fmt.upper()
+        update_job(asset_id, codec=src_fmt)
+        skip_msg, skip_reason = _image_skip_reason(src_fmt, params)
+        if skip_msg:
+            return stop_downloaded("skipped", skip_msg, skip_reason)
+
+    pixel_path = photo_convert.needs_pixel_path(fmt, None, max_mp)
+    if pixel_path and fmt in JPEG_PHOTO_EXTS:
+        width, height, _ = probe_image(src_path, asset_id)
+        pixel_path = photo_convert.needs_pixel_path(
+            fmt, width * height / 1e6 if width and height else None, max_mp)
+    update_job(asset_id, pixel_path=pixel_path)
+
+    if pixel_path:
+        skip_msg, skip_reason = photo_convert.still_problem(src_path, fmt, asset_id)
+        if skip_msg:
+            return stop_downloaded("skipped", skip_msg, skip_reason)
+
     jxl_setting = (f"lossy, distance {jxl_distance}" if jxl_distance > 0
+                   else "lossless" if pixel_path
                    else "lossless JPEG reconstruction") + f", effort {jxl_effort}"
     update_job(asset_id, status="encoding", progress=0.0,
                log=(f"Compressing photo to JPEG XL ({jxl_setting})" if is_jxl else
                     f"Compressing photo (target ~{float(target_savings):.0f}%)"))
     emit_job_update(asset_id)
 
-    if is_jxl:
-        ok, err = _encode_jxl_image(
-            src_path, out_path, asset_id, params.get("threads"),
-            preview=confirm or not replace, distance=jxl_distance, effort=jxl_effort)
-        used_q = jxl_setting
-        if not ok:
-            update_job(asset_id, log=f"JPEG XL: {err}")
-    else:
-        ok, used_q, achieved = compress_image_to_target(
-            src_path, out_path, old_size, target_savings, asset_id)
+    ok, used_q = _encode_photo(asset_id, params, fmt, src_path, out_path, old_size, pixel_path)
+    used_q = used_q or jxl_setting
     if not ok or not os.path.isfile(out_path) or is_cancelled(asset_id):
         cancelled = is_cancelled(asset_id)
         # Keep the encoder's error message unless the user cancelled.
@@ -1465,17 +1512,33 @@ def _asset_size(detail: dict) -> int:
     )
 
 
+def _pixels(detail: dict) -> int:
+    exif = detail.get("exifInfo") or {}
+    return _non_negative_int(
+        exif.get("exifImageWidth") or exif.get("imageWidth")
+    ) * _non_negative_int(exif.get("exifImageHeight") or exif.get("imageHeight"))
+
+
 def _jxl_scratch_size(params: dict, detail: dict, size: int) -> int:
     """JPEG XL output kept for review or download is decoded for a preview."""
     if params.get("photo_format") != "jxl" or not (
         params.get("confirm", True) or not params.get("replace", True)
     ):
         return 0
-    exif = detail.get("exifInfo") or {}
-    pixels = _non_negative_int(
-        exif.get("exifImageWidth") or exif.get("imageWidth")
-    ) * _non_negative_int(exif.get("exifImageHeight") or exif.get("imageHeight"))
-    return max(size, pixels * 4 + 1024**2)
+    return max(size, _pixels(detail) * 8 + 1024**2)  # up to 16-bit RGBA
+
+
+def _png_scratch_size(params: dict, detail: dict, size: int) -> int:
+    """The decoded PNG of a conversion, at most 16-bit RGB. RAW and JPEG XL
+    decoders write their own copy first."""
+    fmt = os.path.splitext(params.get("name") or "")[1].lstrip(".")
+    pixels = _pixels(detail)
+    if not photo_convert.needs_pixel_path(
+            fmt, pixels / 1e6 if pixels else None, params.get("photo_max_mp")):
+        return 0
+    # shortcut: without dimensions, assume 30x the file; a flat PNG can decode larger.
+    decoded = pixels * 6 if pixels else size * 30
+    return decoded * (1 if photo_convert.decoder_for(fmt) == "ffmpeg" else 2)
 
 
 def _disk_needs(
@@ -1501,7 +1564,8 @@ def _disk_needs(
     work_size = size * 2
     if params.get("media") == "image":
         # JPEG quality search briefly keeps a probe as well as the final output.
-        work_size += size + _jxl_scratch_size(params, detail, size)
+        work_size += (size + _jxl_scratch_size(params, detail, size)
+                      + _png_scratch_size(params, detail, size))
     backup = (scheduler.DiskNeed(backup_dir, size, work_prefix),) if replace else ()
     return (scheduler.DiskNeed(WORK_DIR, work_size, work_prefix),) + backup
 

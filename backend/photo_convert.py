@@ -1,0 +1,274 @@
+"""Decode photos to a PNG intermediate and carry their metadata to the encoded file."""
+
+import math
+import os
+import re
+import shutil
+import subprocess
+
+from backend.config import JPEG_PHOTO_EXTS, RAW_PHOTO_EXTS
+from backend.media import probe_image
+from backend.state import run_killable
+
+# Single-frame formats ffmpeg decodes in full. HEIC and AVIF can be tiled and
+# GIF animated, and ffmpeg would keep only one tile or frame of them.
+FFMPEG_PHOTO_EXTS = JPEG_PHOTO_EXTS | {"bmp", "dib", "png", "tif", "tiff", "webp"}
+
+# ffmpeg filter that turns pixels stored with this EXIF orientation upright.
+_UPRIGHT = {2: "hflip", 3: "hflip,vflip", 4: "vflip", 5: "transpose=0",
+            6: "transpose=1", 7: "transpose=3", 8: "transpose=2"}
+
+
+def _run(cmd, asset_id):
+    return run_killable(cmd, asset_id)
+
+
+def _probe(cmd, asset_id):
+    """stdout of a tool that only reads, or None when it fails, times out or the
+    job is cancelled. stderr is dropped, so a warning can't end up in parsed output."""
+    rc, output = run_killable(cmd, asset_id, timeout=60, stderr=subprocess.DEVNULL)
+    return output if rc == 0 else None
+
+
+def _last_line(output, tool):
+    lines = [line for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else f"{tool} failed"
+
+
+def _read_tags(path, asset_id, *tags, groups="-G0"):
+    """First value of each tag per group ("EXIF:DateTimeOriginal"), plus every
+    warning. None when exiftool fails, so callers never mistake that for no tags."""
+    output = _probe(["exiftool", "-a", groups, "-s", "-n", "-Warning",
+                     *[f"-{t}" for t in tags], path], asset_id)
+    if output is None:
+        return None
+    values, warnings = {}, []
+    for line in output.splitlines():
+        group, _, rest = line.lstrip("[").partition("]")
+        name, _, value = rest.partition(":")
+        name, value = name.strip(), value.strip()
+        if name == "Warning":
+            warnings.append(value)
+        else:
+            values.setdefault(f"{group.strip()}:{name}", value)
+    return values, warnings
+
+
+def decoder_for(fmt):
+    """The tool that decodes this format, or None when it is missing or unsafe."""
+    fmt = fmt.lower()
+    if fmt == "jxl":
+        tools = ("djxl",)
+    elif fmt in RAW_PHOTO_EXTS:
+        tools = ("dcraw_emu", "sips")
+    elif fmt in FFMPEG_PHOTO_EXTS:
+        tools = ("ffmpeg",)
+    else:
+        return None
+    if not shutil.which("ffmpeg"):  # every decode ends with an ffmpeg pass
+        return None
+    return next((tool for tool in tools if shutil.which(tool)), None)
+
+
+def needs_pixel_path(fmt, src_mp, max_mp):
+    """JPEG input keeps its direct paths unless the megapixel cap applies.
+
+    An unknown size with a cap set counts as over the cap."""
+    if fmt.lower() not in JPEG_PHOTO_EXTS:
+        return True
+    return bool(max_mp) and (src_mp is None or src_mp > max_mp)
+
+
+_JXL_CONTAINER = b"\0\0\0\x0cJXL \r\n\x87\n"
+# First bytes of a file, and the extensions that go with them.
+_SIGNATURES = (
+    (b"\xff\xd8\xff", ("jpg", *JPEG_PHOTO_EXTS)),
+    (b"\x89PNG\r\n\x1a\n", ("png",)),
+    (b"\xff\x0a", ("jxl",)),
+    (_JXL_CONTAINER, ("jxl",)),
+    (b"GIF8", ("gif",)),
+    (b"BM", ("bmp", "dib")),
+    *((magic, ("tif", "tiff")) for magic in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+")),
+)
+
+
+def real_format(path, ext):
+    """The format in the file's header, since the extension can be wrong. None when
+    it is not one of ours. A RAW extension stands unless the header names another
+    photo format: most RAW files are TIFFs inside, the rest have their own header."""
+    ext = ext.lower()
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return None
+    if head[:4] == b"RIFF" and head[8:] == b"WEBP":
+        return "webp"
+    exts = next((exts for magic, exts in _SIGNATURES if head.startswith(magic)), ())
+    if ext in exts or (ext in RAW_PHOTO_EXTS and (not exts or "tif" in exts)):
+        return ext
+    return exts[0] if exts else None
+
+
+def _is_animated(path):
+    """None when the file can't be read or a PNG ends before its image data."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(21)
+            if head[12:16] == b"VP8X":   # WebP extended header, bit 1 = animation
+                return len(head) > 20 and bool(head[20] & 2)
+            if not head.startswith(b"\x89PNG\r\n\x1a\n"):
+                return False
+            fh.seek(8)
+            # APNG declares acTL before the first IDAT. Walk the chunks, since text
+            # chunks can hold either name or push acTL far into the file.
+            while len(header := fh.read(8)) == 8:
+                if header[4:] in (b"acTL", b"IDAT"):
+                    return header[4:] == b"acTL"
+                fh.seek(int.from_bytes(header[:4], "big") + 4, os.SEEK_CUR)  # data and CRC
+    except OSError:
+        pass
+    return None
+
+
+def still_problem(src, fmt, asset_id):
+    """Why decoding would keep only part of the source, as (message, skip reason).
+    ("", "") for a single still image."""
+    fmt = fmt.lower()
+    unreadable = ("Could not check the frames or pages of this photo", "unreadable")
+    if fmt == "jxl":
+        info = _probe(["jxlinfo", src], asset_id)
+        if info is None:
+            return unreadable
+        animated = "JPEG XL animation" in info
+    elif fmt in ("tif", "tiff"):
+        read = _read_tags(src, asset_id, "ImageWidth", "SubfileType", groups="-G1")
+        if read is None:
+            return unreadable
+        tags = read[0]
+        # Reduced-resolution IFDs (SubfileType bit 0) are thumbnails, not pages.
+        pages = [key for key in tags if re.fullmatch(r"IFD\d+:ImageWidth", key)
+                 and not int(tags.get(key.replace("ImageWidth", "SubfileType"), "0") or 0) & 1]
+        if len(pages) > 1:
+            return "Multi-page TIFFs are not converted", "multi-page"
+        # ffmpeg decodes the first image. RAW files saved as .tif keep a thumbnail there.
+        if int(tags.get("IFD0:SubfileType") or 0) & 1:
+            return "The first image in this TIFF is only a thumbnail", "thumbnail first"
+        animated = False
+    else:
+        animated = _is_animated(src)
+        if animated is None:
+            return unreadable
+    return ("Animated images are not converted", "animated") if animated else ("", "")
+
+
+def has_transparency(path, asset_id):
+    """True when any pixel is less than fully opaque, palette tRNS included,
+    or when that can't be checked."""
+    # signalstats has no 16-bit gray input, and 8-bit rounds 65534 up to opaque. So a
+    # 16-bit PNG (the big-endian formats) first maps every value below 65535 to 0.
+    pix_fmt = probe_image(path, asset_id)[2]
+    if not pix_fmt:
+        return True
+    deep = pix_fmt.endswith("be")
+    alpha = ("format=rgba64le,alphaextract,lut=c0='if(lt(val,65535),0,65535)',format=gray" if deep
+             else "format=rgba,alphaextract")
+    rc, output = _run(["ffmpeg", "-v", "error", "-i", path, "-vf",
+                       f"{alpha},signalstats,metadata=print:key=lavfi.signalstats.YMIN:file=-",
+                       "-f", "null", "-"], asset_id)
+    lowest = [int(value) for value in re.findall(r"YMIN=(\d+)", output)]
+    return rc != 0 or not lowest or min(lowest) < (128 if deep else 255)
+
+
+def decode_to_png(src, fmt, out_png, max_mp, asset_id):
+    """Write upright pixels at the source's bit depth, with its ICC profile, to out_png.
+
+    Downscales to max_mp megapixels when the source is larger. Returns (ok, error)."""
+    decoder = decoder_for(fmt)
+    if not decoder:
+        return False, f"No decoder for {fmt.upper()}"
+    stage, filters = src, []
+    if decoder != "ffmpeg":
+        stage = out_png + (".png" if decoder == "djxl" else ".tiff")
+        cmd = {"djxl": ["djxl", src, stage],
+               "dcraw_emu": ["dcraw_emu", "-T", "-6", "-w", "-Z", stage, src],
+               "sips": ["sips", "-s", "format", "tiff", src, "--out", stage]}[decoder]
+        rc, output = _run(cmd, asset_id)
+        if rc != 0 or not os.path.isfile(stage):
+            _remove(stage)
+            return False, _last_line(output, decoder)
+    if decoder in ("ffmpeg", "sips"):
+        # djxl and dcraw_emu already turn the pixels upright; these keep the tag.
+        read = _read_tags(src, asset_id, "Orientation")
+        if read is None:
+            return False, "Could not read the orientation of the original"
+        orientation = read[0].get("EXIF:Orientation") or read[0].get("XMP:Orientation", "1")
+        if orientation.isdigit() and int(orientation) in _UPRIGHT:
+            filters.append(_UPRIGHT[int(orientation)])
+    width, height, _ = probe_image(stage, asset_id)
+    if not width or not height:
+        if stage != src:
+            _remove(stage)
+        return False, "Could not read the image size"
+    if max_mp and width * height > max_mp * 1e6:
+        scale = math.floor(math.sqrt(max_mp * 1e6 / (width * height)) * 1e6) / 1e6
+        filters.append(f"scale=trunc(iw*{scale}):trunc(ih*{scale}):flags=lanczos")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-noautorotate", "-i", stage, "-frames:v", "1"]
+    if filters:
+        cmd += ["-vf", ",".join(filters)]
+    rc, output = _run(cmd + [out_png], asset_id)
+    if stage != src:
+        _remove(stage)
+    if rc != 0 or not os.path.isfile(out_png) or os.path.getsize(out_png) == 0:
+        return False, _last_line(output, "ffmpeg")
+    return True, ""
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def copy_metadata(src, dst, asset_id):
+    """Copy every tag from src to dst, then mark dst upright and fix its size tags.
+
+    decode_to_png always writes upright pixels, so Orientation becomes 1. Fails
+    when the capture date did not make it across, whatever exiftool returned."""
+    if not shutil.which("exiftool"):
+        return False, "exiftool is not installed"
+    checked = ("DateTimeOriginal", "CreateDate", "GPSLatitude", "GPSLongitude")
+    read = _read_tags(src, asset_id, *checked)
+    if read is None:
+        return False, "Could not read the metadata of the original"
+    before, warnings = read
+    if any("Brotli" in warning for warning in warnings):
+        return False, "exiftool cannot read the compressed metadata (install libio-compress-brotli-perl)"
+    commands = [
+        ["exiftool", "-overwrite_original", "-tagsFromFile", src, "-all:all", dst],
+        # -wm w only updates tags that exist, so nothing new is added.
+        ["exiftool", "-overwrite_original", "-wm", "w", "-Orientation#=1", "-tagsFromFile", "@",
+         "-ExifIFD:ExifImageWidth<File:ImageWidth", "-ExifIFD:ExifImageHeight<File:ImageHeight",
+         "-XMP-exif:PixelXDimension<File:ImageWidth", "-XMP-exif:PixelYDimension<File:ImageHeight",
+         "-XMP-tiff:ImageWidth<File:ImageWidth", "-XMP-tiff:ImageLength<File:ImageHeight", dst],
+    ]
+    for cmd in commands:
+        rc, output = _run(cmd, asset_id)
+        if rc != 0:
+            return False, _last_line(output, "exiftool")
+    read = _read_tags(dst, asset_id, *checked)
+    if read is None:
+        return False, "Could not read the metadata of the new file"
+    after = read[0]
+    # Compare within one group: an XMP date can carry a time zone the EXIF one lacks.
+    date = next((key for key in ("EXIF:DateTimeOriginal", "EXIF:CreateDate",
+                                 "XMP:DateTimeOriginal", "XMP:CreateDate") if before.get(key)), None)
+    if date and after.get(date) != before[date]:
+        return False, "The capture date was not copied to the new file"
+    for name in ("GPSLatitude", "GPSLongitude"):
+        key = next((f"{group}:{name}" for group in ("EXIF", "XMP") if before.get(f"{group}:{name}")),
+                   None)
+        if key and after.get(key) != before[key]:
+            return False, "The GPS position was not copied to the new file"
+    return True, ""

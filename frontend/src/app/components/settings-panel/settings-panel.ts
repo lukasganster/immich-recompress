@@ -82,6 +82,10 @@ export class SettingsPanelComponent {
     }
   }
 
+  onMaxMp(value: number | null): void {
+    this.update({ photo_max_mp: value !== null && Number.isFinite(value) && value > 0 ? value : null });
+  }
+
   onJxlEffort(value: number | null): void {
     if (value !== null && Number.isFinite(value)) {
       this.update({ photo_jxl_effort: Math.min(9, Math.max(1, Math.round(value))) });
@@ -133,13 +137,16 @@ export class SettingsPanelComponent {
   }
 
   get photoSummary(): string {
+    const extras = `${this.s.compress_raw ? ' · RAW' : ''}`
+      + `${this.s.photo_max_mp ? ` · max ${this.s.photo_max_mp} MP` : ''}`;
     if (this.s.photo_format === 'jxl') {
       const mode = this.s.photo_jxl_distance > 0
         ? `lossy · distance ${this.s.photo_jxl_distance}`
         : 'lossless';
-      return `JPEG XL · ${mode} · effort ${this.s.photo_jxl_effort}`;
+      return `JPEG XL · ${mode} · effort ${this.s.photo_jxl_effort}${extras}`;
     }
-    return `JPEG · −${this.s.photo_target_savings}% target${this.s.compress_raw ? ' · RAW→JPEG' : ''}`;
+    const chroma = { source: '', '444': ' · 4:4:4', '420': ' · 4:2:0' }[this.s.photo_jpeg_chroma ?? 'source'];
+    return `JPEG · −${this.s.photo_target_savings}% target${chroma}${extras}`;
   }
 
   /** The saved choice is JPEG XL, but this server cannot produce it. */

@@ -292,7 +292,7 @@ class WorkerTest(unittest.TestCase):
 
     @staticmethod
     def download(env, asset_id, path, **kwargs):
-        Path(path).write_bytes(b"x" * 1000)
+        Path(path).write_bytes(b"\xff\xd8\xff" + b"x" * 997)
         return True, ""
 
     @staticmethod

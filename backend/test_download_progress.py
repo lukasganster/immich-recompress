@@ -288,7 +288,7 @@ class JobDownloadProgressTest(unittest.TestCase):
         (self.directory / f"{asset_id}_out.mp4").write_bytes(b"encoded")
         return True
 
-    def encode_image(self, src, out, old_size, target_pct, asset_id):
+    def encode_image(self, src, out, old_size, target_pct, asset_id, pix_fmt="yuvj420p"):
         Path(out).write_bytes(b"encoded")
         return True, 80, 99
 
@@ -304,7 +304,7 @@ class JobDownloadProgressTest(unittest.TestCase):
         def stream(chunk_size):
             for index in range(4):
                 self.now += 1.1
-                yield b"x" * (1024 * 1024)
+                yield b"\xff\xd8\xff" + b"x" * (1024 * 1024 - 3)
                 self.observations.append(dict(_jobs["still"]))
                 if index + 1 == cancel_after_chunks:
                     jobs.update_job("still", _cancel=True)
