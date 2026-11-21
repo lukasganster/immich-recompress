@@ -55,6 +55,10 @@ _asset_key_lock = threading.Lock()
 _discovery_cache = {}
 _discovery_lock = threading.Lock()
 
+# --- JPEG XL header probes running for the browse list ((asset_id, size) -> Future) ---
+_jxl_inflight = {}
+_jxl_inflight_lock = threading.Lock()
+
 # --- SSE subscribers ---
 _subscribers = []
 _sub_lock = threading.Lock()
