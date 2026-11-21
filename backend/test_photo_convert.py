@@ -612,13 +612,13 @@ class DiskNeedTest(unittest.TestCase):
         return need.amount
 
     def test_png_path_counts_sixteen_bit_pixels(self):
-        base = 3_000_000
-        self.assertEqual(self.work_need("a.jpg", 4000, 3000), base)
+        base, still = 3_000_000, 1_000_000  # JPEG gets room for a still cut from its clip
+        self.assertEqual(self.work_need("a.jpg", 4000, 3000), base + still)
         self.assertEqual(self.work_need("a.tif", 4000, 3000), base + 12_000_000 * 6)
         self.assertEqual(self.work_need("a.cr2", 4000, 3000), base + 12_000_000 * 12)
         self.assertEqual(self.work_need("a.jpg", 4000, 3000, photo_max_mp=3),
-                         base + 12_000_000 * 6)
-        self.assertEqual(self.work_need("a.jpg", 4000, 3000, photo_max_mp=20), base)
+                         base + still + 12_000_000 * 6)
+        self.assertEqual(self.work_need("a.jpg", 4000, 3000, photo_max_mp=20), base + still)
 
     def test_unknown_dimensions_fall_back_to_the_file_size(self):
         self.assertEqual(self.work_need("a.tif"), 3_000_000 + 30_000_000)

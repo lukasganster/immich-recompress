@@ -57,7 +57,23 @@ describe('JPEG XL review', () => {
     expect(element.textContent).not.toContain('Lossless JPEG reconstruction');
   });
 
-  it('shows the encoded distance even when the current settings have changed', () => {
+  it('says what happens to the motion video of a live photo', () => {
+    TestBed.configureTestingModule({
+      imports: [ReviewModalComponent], providers: [provideHttpClient()],
+    });
+    const fixture = TestBed.createComponent(ReviewModalComponent);
+    TestBed.inject(StoreService).jobs.set({ photo: {
+      id: 'photo', name: 'MVIMG.jpg', media: 'image', status: 'review', codec: 'JPG',
+      new_codec: 'JPEG XL', photo_format: 'jxl', old_size: 1000, new_size: 750,
+      motion_note: 'Motion video removed (setting: Remove)',
+    } as JobPublic });
+    fixture.componentInstance.show('photo');
+    fixture.detectChanges();
+    expect((fixture.nativeElement as HTMLElement).textContent)
+      .toContain('Motion video removed (setting: Remove)');
+  });
+
+  it('shows the encoded distance and effort even when the current settings have changed', () => {
     TestBed.configureTestingModule({
       imports: [ReviewModalComponent], providers: [provideHttpClient()],
     });

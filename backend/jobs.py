@@ -92,6 +92,7 @@ def new_job(asset_id, params):
         "photo_max_mp": params.get("photo_max_mp"),
         "photo_jpeg_chroma": params.get("photo_jpeg_chroma", "source"),
         "pixel_path": None,
+        "motion_note": None,
         "compress_raw": params.get("compress_raw", False),
         "preset": params.get("preset", "medium"),
         "threads": params.get("threads"),
@@ -489,12 +490,34 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
       2. copy metadata (albums / favorite / shared links / stack / sidecar) from
          the old asset to it via copyAsset, and its tags plus `tag_name` if set,
       3. restore the original capture date and location on the new asset,
-      4. move the OLD asset to the trash (recoverable for the retention period).
+      4. for a photo with a linked motion video: link it to the new asset, unless
+         the motion setting is Remove,
+      5. move the OLD asset to the trash (recoverable for the retention period),
+      6. with Remove, trash the motion video too.
+
+    copyAsset does not carry the live photo link. The old still's link is never
+    cleared: Immich v3.4 refuses to unlink a clip it extracted from a motion
+    photo, and unlinking would show the clip on the timeline. Two stills may
+    share one clip, and emptying the trash keeps a clip another asset links.
 
     The original's capture date is set on the new asset so it keeps its place in
     the timeline. Returns True on success. Used by the worker and the confirm
     endpoint.
     """
+    with _state_lock:
+        job = dict(_jobs.get(asset_id) or {})
+    video_id, keep_motion, motion_note = None, False, ""
+    if job.get("media") == "image":
+        video_id = job.get("_video_id")
+        error = _motion_link_error(env, asset_id, video_id)
+        if error:
+            return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                                  error, out_path)
+        keep_motion = job.get("motion_action", "remove") != "remove"
+        if video_id:
+            motion_note = (". Motion video kept (relinked)" if keep_motion
+                           else ". Motion video removed (setting: Remove)")
+
     update_job(asset_id, status="replacing", log="Uploading compressed file…")
     emit_job_update(asset_id)
     if not out_path or not os.path.isfile(out_path):
@@ -554,6 +577,15 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
                               "Capture metadata update failed – new asset created, original kept",
                               out_path)
 
+    if video_id and keep_motion:
+        update_job(asset_id, log="Linking the motion video to the new photo…")
+        emit_job_update(asset_id)
+        if not set_live_photo_link(env, new_id, video_id):
+            # Nothing is trashed yet; take the new upload back out of the timeline.
+            return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                                  "Could not link the motion video – "
+                                  f"{_trash_uploads(env, new_id)}, original kept", out_path)
+
     update_job(asset_id, log="Moving original to trash…")
     emit_job_update(asset_id)
     if not trash_asset(env, asset_id):
@@ -562,10 +594,17 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
     if tag_id:
         _drop_tag_scans()  # again, for a scan that ran before the original was gone
 
+    if video_id and not keep_motion:
+        update_job(asset_id, log="Moving motion video to trash…")
+        emit_job_update(asset_id)
+        if not trash_asset(env, video_id):
+            return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                                  "Replaced, but the motion video could not be deleted", out_path)
+
     # Before "done": a finished job can be cleared, which would lose the path.
     discard_backup(asset_id)
     update_job(asset_id, status="done",
-               log="Done – new asset created, original in trash")
+               log="Done – new asset created, original in trash" + motion_note)
     emit_job_update(asset_id)
     append_csv_log([utcnow_iso(), asset_id, name, codec or "",
                     old_size, new_size, savings, "done"])
@@ -908,7 +947,7 @@ def _image_skip_reason(src_fmt: str, params: dict) -> tuple[str, str]:
     return "", ""
 
 
-def _encode_photo(asset_id, params, fmt, src, out_path, old_size, pixel_path):
+def _encode_photo(asset_id, params, fmt, src, out_path, old_size, pixel_path, has_clip):
     """Encode one still to out_path, through a decoded PNG when `pixel_path` is set,
     and log any failure on the job. Returns (ok, JPEG quality label or None)."""
     is_jxl = params.get("photo_format", "jpeg") == "jxl"
@@ -940,6 +979,10 @@ def _encode_photo(asset_id, params, fmt, src, out_path, old_size, pixel_path):
         ok, err = photo_convert.copy_metadata(src, out_path, asset_id)
         if not ok:
             update_job(asset_id, log=f"Metadata: {err}")
+    # The other outputs come straight from a JPEG that is known to have no motion tags.
+    if ok and (pixel_path or has_clip) and photo_convert.motion_trailer(out_path, asset_id, quick=False) != 0:
+        ok = False
+        update_job(asset_id, log="Motion tags remain in the new file")
     cleanup_temp(decoded_path)
     return ok, used_q
 
@@ -1061,6 +1104,35 @@ def process_image_job(env, asset_id, params):
         if skip_msg:
             return stop_downloaded("skipped", skip_msg, skip_reason)
 
+    # A motion photo carries its clip after the JPEG. Immich keeps its own copy
+    # as the linked video, so encode the still alone; the backup keeps the clip.
+    video_id = (params.get("_source_detail") or {}).get("livePhotoVideoId")
+    keep_motion = params.get("motion_action", "remove") != "remove"
+    clip = photo_convert.motion_trailer(src_path, asset_id, quick=fmt in JPEG_PHOTO_EXTS)
+    if clip is None:
+        return stop_downloaded("skipped", "Could not confirm where the embedded motion clip starts",
+                               "unknown motion layout")
+    if clip and not video_id and keep_motion:
+        return stop_downloaded("skipped", "Immich has not extracted the embedded motion clip, so "
+                               "replacing the photo would lose it", "motion not extracted")
+    still_path = src_path
+    if clip:
+        still_path = os.path.join(WORK_DIR, f"{asset_id}_still{ext}")
+        ok, err = photo_convert.strip_motion(src_path, still_path, clip, asset_id)
+        if not ok:
+            cleanup_temp(still_path)
+            return stop_downloaded("error", f"Motion clip: {err}")
+        # Savings count against the still: the clip already lives on as Immich's video.
+        old_size = os.path.getsize(still_path)
+        update_job(asset_id, old_size=old_size)
+    motion_note = None
+    if video_id:
+        motion_note = ("Motion video kept (relinked)" if keep_motion
+                       else "Motion video removed (setting: Remove)")
+    elif clip:
+        motion_note = "Embedded motion clip removed (setting: Remove)"
+    # The replacement stops if the link is no longer this one, None included.
+    update_job(asset_id, motion_note=motion_note, _video_id=video_id)
     jxl_setting = (f"lossy, distance {jxl_distance}" if jxl_distance > 0
                    else "lossless" if pixel_path
                    else "lossless JPEG reconstruction") + f", effort {jxl_effort}"
@@ -1069,8 +1141,11 @@ def process_image_job(env, asset_id, params):
                     f"Compressing photo (target ~{float(target_savings):.0f}%)"))
     emit_job_update(asset_id)
 
-    ok, used_q = _encode_photo(asset_id, params, fmt, src_path, out_path, old_size, pixel_path)
+    ok, used_q = _encode_photo(asset_id, params, fmt, still_path, out_path, old_size, pixel_path,
+                               has_clip=bool(clip))
     used_q = used_q or jxl_setting
+    if still_path != src_path:
+        cleanup_temp(still_path)
     if not ok or not os.path.isfile(out_path) or is_cancelled(asset_id):
         cancelled = is_cancelled(asset_id)
         # Keep the encoder's error message unless the user cancelled.
@@ -1105,7 +1180,8 @@ def process_image_job(env, asset_id, params):
                new_codec=output_codec, _output_mime=output_mime,
                _upload_name=upload_name,
                log=(f"Compressed: {savings_pct:.0f}% saved ({used_q})" if is_jxl else
-                    f"Compressed: {savings_pct:.0f}% saved (target ~{float(target_savings):.0f}%, {used_q})"))
+                    f"Compressed: {savings_pct:.0f}% saved (target ~{float(target_savings):.0f}%, {used_q})")
+               + (f". {motion_note}" if motion_note else ""))
     emit_job_update(asset_id)
 
     if not replace:
@@ -1583,6 +1659,9 @@ def _disk_needs(
         # JPEG quality search briefly keeps a probe as well as the final output.
         work_size += (size + _jxl_scratch_size(params, detail, size)
                       + _png_scratch_size(params, detail, size))
+        name_ext = os.path.splitext(params.get("name") or "")[1].lstrip(".").lower()
+        if name_ext in JPEG_PHOTO_EXTS:
+            work_size += size  # a motion photo's still, cut from its clip
     backup = (scheduler.DiskNeed(backup_dir, size, work_prefix),) if replace else ()
     return (scheduler.DiskNeed(WORK_DIR, work_size, work_prefix),) + backup
 
@@ -1623,6 +1702,10 @@ def _prepare_job(asset_id: str) -> scheduler.PreparedWork:
                 return False
 
             return scheduler.PreparedWork(run=skip_image, assets=frozenset(assets))
+        video_id = detail.get("livePhotoVideoId")
+        if video_id and not params.get("download_only"):
+            # Replacing the still relinks or trashes its clip, so own it too.
+            assets.add(video_id)
     elif params.get("media") != "motionphoto" and not params.get("download_only"):
         skip_codecs = [
             codec.strip().lower()
