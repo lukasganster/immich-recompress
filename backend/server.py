@@ -54,4 +54,4 @@ if __name__ == "__main__":
     # Set HOST=0.0.0.0 explicitly (as the Docker image does) to override.
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5050"))
-    app.run(host=host, port=port, threaded=True)
+    from waitress import serve; serve(app, host=host, port=port, threads=12, channel_timeout=86400)

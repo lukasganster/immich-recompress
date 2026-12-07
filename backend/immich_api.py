@@ -203,7 +203,7 @@ def download_original(
         if is_cancelled(job_id):
             return False, "cancelled"
         try:
-            with requests.get(url, headers=headers, stream=True, timeout=300) as resp:
+            with requests.get(url, headers=headers, stream=True, timeout=(10, 45)) as resp:
                 if resp.status_code != 200:
                     reason = f"Immich HTTP {resp.status_code}"
                     if 400 <= resp.status_code < 500:
@@ -317,7 +317,7 @@ def upload_new_asset(env, path, name, file_created_at, file_modified_at, mime):
                     "fileModifiedAt": file_modified_at or now,
                     "filename": name}
             resp = requests.post(url, headers={"x-api-key": env["api_key"]},
-                                 files=files, data=data, timeout=600)
+                                 files=files, data=data, timeout=(10, 90))
         if resp.status_code not in (200, 201):
             return None, f"Upload HTTP {resp.status_code}"
         body = resp.json()
