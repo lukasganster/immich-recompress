@@ -328,7 +328,6 @@ def run_handbrake(cmd, asset_id, source_duration):
         ch = proc.stdout.read(1)
         if not ch:
             break
-        last_activity = time.time()
         if ch in ("\r", "\n"):
             line = buf.strip()
             buf = ""
@@ -363,11 +362,6 @@ def run_handbrake(cmd, asset_id, source_duration):
     proc.wait()
     unregister_proc(asset_id)
     emit_job_update(asset_id)
-    if proc.returncode != 0 and not is_cancelled(asset_id) and cmd and cmd[0] == "ffmpeg" and "libx265" not in cmd:
-        fb_cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info", "-i", cmd[cmd.index("-i") + 1], "-map_metadata", "0", "-c:v", "libx265", "-crf", "26", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", cmd[-1]]
-        update_job(asset_id, progress=0.0, log="GPU fallback -> CPU libx265")
-        emit_job_update(asset_id)
-        return run_handbrake(fb_cmd, asset_id, source_duration)
     return proc.returncode == 0
 
 
