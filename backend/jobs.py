@@ -311,17 +311,35 @@ def run_handbrake(cmd, asset_id, source_duration):
     register_proc(asset_id, proc)   # so a running encode can be killed/cancelled
 
     last_emit = 0.0
+    last_activity = time.time()
     buf = ""
+    def _watchdog():
+        while proc.poll() is None:
+            time.sleep(5)
+            if time.time() - last_activity > 90:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+    import threading
+    threading.Thread(target=_watchdog, daemon=True).start()
     while True:
         ch = proc.stdout.read(1)
         if not ch:
             break
+        last_activity = time.time()
         if ch in ("\r", "\n"):
             line = buf.strip()
             buf = ""
             if not line:
                 continue
             pct = _progress_from_line(line)
+            if pct is None and "time=" in line and source_duration and source_duration > 0:
+                tm = re.search(r"time=(\d+):(\d+):(\d+\.\d+)", line)
+                if tm:
+                    cur_s = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + float(tm.group(3))
+                    pct = min(99.9, max(0.0, cur_s / source_duration * 100.0))
             changes = {"log": line}
             if pct is not None:
                 changes["progress"] = round(pct, 1)
@@ -345,6 +363,11 @@ def run_handbrake(cmd, asset_id, source_duration):
     proc.wait()
     unregister_proc(asset_id)
     emit_job_update(asset_id)
+    if proc.returncode != 0 and not is_cancelled(asset_id) and cmd and cmd[0] == "ffmpeg" and "libx265" not in cmd:
+        fb_cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info", "-i", cmd[cmd.index("-i") + 1], "-map_metadata", "0", "-c:v", "libx265", "-crf", "26", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", cmd[-1]]
+        update_job(asset_id, progress=0.0, log="GPU fallback -> CPU libx265")
+        emit_job_update(asset_id)
+        return run_handbrake(fb_cmd, asset_id, source_duration)
     return proc.returncode == 0
 
 

@@ -143,7 +143,7 @@ ENCODER_CATALOG = [
     {"id": "vaapi_av1",  "hb": "vaapi_av1",  "label": "AV1 (VAAPI)",
      "hw": True,  "qmin": 60, "qmax": 160, "qdefault": 110, "qbetter": "low", "threadopt": None,
      "qterm": "QP", "qbands": (80, 92, 104, 116)},
-    {"id": "vce_h265",   "hb": "vce_h265",   "label": "HEVC (AMD VCE)",
+    {"id": "vce_av1", "hb": "vce_av1", "label": "AV1 (AMD VCE)", "hw": True, "qmin": 18, "qmax": 50, "qdefault": 32, "qbetter": "low", "threadopt": None, "qterm": "CQ", "qbands": (24, 29, 34, 40)}, {"id": "vce_h265",   "hb": "vce_h265",   "label": "HEVC (AMD VCE)",
      "hw": True,  "qmin": 18, "qmax": 40, "qdefault": 24, "qbetter": "low",  "threadopt": None,
      "qterm": "CQ", "qbands": _RF_BANDS},
 ]
@@ -213,11 +213,32 @@ def cpu_count():
 
 
 def build_handbrake_cmd(src, out, encoder, quality, preset, resolution="original", threads=None):
+    if encoder in ("vce_h265", "vce_av1"):
+        is_motion = "_motion_src" in os.path.basename(src) or "_motion_src" in os.path.basename(out)
+        if is_motion:
+            cmd = [
+                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info",
+                "-i", src, "-map_metadata", "0",
+                "-c:v", "libx265", "-crf", str(int(quality)), "-preset", "fast",
+                "-pix_fmt", "yuv420p", "-c:a", "copy",
+                "-movflags", "+faststart", out,
+            ]
+            return cmd
+        codec = "hevc_amf" if encoder == "vce_h265" else "av1_amf"
+        cmd = [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info",
+            "-i", src, "-map_metadata", "0",
+            "-c:v", codec, "-rc", "qvbr",
+            "-qvbr_quality_level", str(int(quality)),
+            "-quality", "quality", "-c:a", "copy",
+        ]
+        edge = RESOLUTION_LONG_EDGE.get(str(resolution))
+        if edge:
+            cmd += ["-vf", f"scale='if(gt(iw,ih),min({edge},iw),-2)':'if(gt(iw,ih),-2,min({edge},ih))'"]
+        cmd += ["-movflags", "+faststart", out]
+        return cmd
     spec = encoder_spec(encoder)
-    cmd = ["HandBrakeCLI", "-i", src, "-o", out,
-           "-e", spec["hb"], "-q", str(quality)]
-    # Presets and CPU-thread caps only apply to the software encoders; hardware
-    # encoders ignore both (the GPU media engine does the work).
+    cmd = ["HandBrakeCLI", "-i", src, "-o", out, "-e", spec["hb"], "-q", str(quality)]
     if not spec["hw"] and preset:
         cmd += ["--encoder-preset", str(preset)]
     if not spec["hw"] and spec["threadopt"] and threads:
@@ -225,7 +246,6 @@ def build_handbrake_cmd(src, out, encoder, quality, preset, resolution="original
     edge = RESOLUTION_LONG_EDGE.get(str(resolution))
     if edge:
         cmd += ["--maxWidth", str(edge), "--maxHeight", str(edge)]
-    cmd += ["--optimize"]
     return cmd
 
 
