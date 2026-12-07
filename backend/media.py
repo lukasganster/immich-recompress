@@ -230,7 +230,7 @@ def build_handbrake_cmd(src, out, encoder, quality, preset, resolution="original
             "-i", src, "-map_metadata", "0",
             "-c:v", codec, "-rc", "qvbr",
             "-qvbr_quality_level", str(int(quality)),
-            "-quality", "quality", "-c:a", "copy",
+            "-quality", "quality", "-pix_fmt", "nv12", "-c:a", "copy",
         ]
         edge = RESOLUTION_LONG_EDGE.get(str(resolution))
         if edge:
