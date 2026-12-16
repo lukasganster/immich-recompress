@@ -317,7 +317,7 @@ def upload_new_asset(env, path, name, file_created_at, file_modified_at, mime):
                     "fileModifiedAt": file_modified_at or now,
                     "filename": name}
             resp = requests.post(url, headers={"x-api-key": env["api_key"]},
-                                 files=files, data=data, timeout=(10, 90))
+                                 files=files, data=data, timeout=600)
         if resp.status_code not in (200, 201):
             return None, f"Upload HTTP {resp.status_code}"
         body = resp.json()
