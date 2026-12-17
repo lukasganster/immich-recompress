@@ -74,8 +74,6 @@ class WatchdogTest(unittest.TestCase):
         self.stack.enter_context(patch.object(jobs, "is_cancelled", lambda asset_id: False))
 
     def test_active_encode_survives_past_inactivity_threshold(self):
-        # Total runtime (~0.24s) exceeds INACTIVITY_TIMEOUT_S (0.12s),
-        # but a chunk arrives every 0.04s, so the watchdog must not kill it.
         chunks = [
             "frame=  30 fps=30.0 time=00:00:01.00\r", 0.04,
             "frame=  60 fps=30.0 time=00:00:02.00\r", 0.04,
@@ -89,11 +87,9 @@ class WatchdogTest(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertEqual(proc.kill_calls, 0)
-        # run_handbrake caps progress at 99.9
         self.assertAlmostEqual(_jobs[ASSET]["progress"], 99.9)
 
     def test_stalled_encode_is_killed_after_threshold(self):
-        # Process emits one line and then stalls for 0.35s (> INACTIVITY_TIMEOUT_S).
         chunks = ["Encoding: task 1 of 1, 0.00 %\r", 0.35]
         proc = _FakePopen(chunks, returncode=0)
         with patch.object(jobs.subprocess, "Popen", return_value=proc):
@@ -121,7 +117,6 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("libx265", calls[1])
 
-        # Cancelled jobs must not trigger a CPU retry
         calls.clear()
         with patch.object(jobs.subprocess, "Popen", side_effect=fake_popen), \
                 patch.object(jobs, "is_cancelled", lambda asset_id: True):
