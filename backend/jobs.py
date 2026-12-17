@@ -292,6 +292,10 @@ def _progress_from_line(line):
     return _parse_pct(line)
 
 
+INACTIVITY_TIMEOUT_S = 90.0
+WATCHDOG_POLL_S = 5.0
+
+
 def _backend_error_name(cmd):
     """Name the encoder backend that actually ran (FFmpeg AMF or HandBrakeCLI)."""
     if cmd and cmd[0] == "ffmpeg":
@@ -322,8 +326,8 @@ def run_handbrake(cmd, asset_id, source_duration):
     buf = ""
     def _watchdog():
         while proc.poll() is None:
-            time.sleep(5)
-            if time.monotonic() - last_activity > 90:
+            time.sleep(WATCHDOG_POLL_S)
+            if time.monotonic() - last_activity > INACTIVITY_TIMEOUT_S:
                 try:
                     proc.kill()
                 except OSError:
