@@ -256,7 +256,8 @@ class TaggedReplacementTest(unittest.TestCase):
         self.assertIn("original kept", _jobs["original"]["log"])
 
     def test_live_photo_recompression_sends_no_tag_request(self):
-        self.immich.assets.update(still=self.immich.asset([TRAVEL]), clip=self.immich.asset([]))
+        self.immich.assets.update(still={**self.immich.asset([TRAVEL]), "livePhotoVideoId": "clip"},
+                                  clip=self.immich.asset([]))
         self.assertTrue(do_recompress_motion(ENV, "still", "clip", str(self.output), "clip.mov", 100, 50, 50))
         self.assertIn("trash", self.immich.names())
         self.assertFalse({"upsert", "tag"} & set(self.immich.names()))

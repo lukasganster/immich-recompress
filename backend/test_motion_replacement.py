@@ -28,6 +28,7 @@ class MotionReplacementTest(unittest.TestCase):
         self.events = []
         self.visibility = "timeline"
         self.link = "old-clip"
+        self.link_status, self.link_applied, self.trash_status = 200, True, 204
         self.trashed = []
         self.stack.enter_context(
             patch.dict(_jobs, {"still": {
@@ -38,7 +39,8 @@ class MotionReplacementTest(unittest.TestCase):
         self.stack.enter_context(
             patch(
                 "backend.immich_api.requests.get",
-                return_value=Mock(status_code=200, json=lambda: {}),
+                side_effect=lambda *args, **kwargs: Mock(
+                    status_code=200, json=lambda: {"livePhotoVideoId": self.link}),
             )
         )
         self.stack.enter_context(
@@ -71,13 +73,14 @@ class MotionReplacementTest(unittest.TestCase):
             return Mock(status_code=self.hide_status)
         self.assertTrue(url.endswith("/still"))
         self.events.append("link")
-        self.link = kwargs["json"]["livePhotoVideoId"]
-        return Mock(status_code=200)
+        if self.link_applied:
+            self.link = kwargs["json"]["livePhotoVideoId"]
+        return Mock(status_code=self.link_status)
 
     def trash(self, url, **kwargs):
         self.events.append("trash")
         self.trashed.extend(kwargs["json"]["ids"])
-        return Mock(status_code=204)
+        return Mock(status_code=self.trash_status)
 
     def replace(self):
         return do_recompress_motion(
@@ -128,6 +131,31 @@ class MotionReplacementTest(unittest.TestCase):
         self.assertTrue(do_strip_motion(self.env, "still", "old-clip", "motion.mp4", 100))
         self.assertEqual(self.trashed, ["old-clip"])
         self.assertFalse(self.backup.exists())
+
+    def test_failed_link_trashes_the_new_clip(self):
+        self.link_status, self.link_applied = 500, False
+        self.assertFalse(self.replace())
+        self.assertEqual(self.trashed, ["new-clip"])
+        self.assertIn("moved to trash", _jobs["still"]["log"])
+
+    def test_failed_link_and_failed_cleanup_name_the_new_clip(self):
+        self.link_status, self.link_applied, self.trash_status = 500, False, 500
+        self.assertFalse(self.replace())
+        self.assertIn("remove it by hand: new-clip", _jobs["still"]["log"])
+
+    def test_link_applied_despite_an_error_keeps_the_new_clip(self):
+        self.link_status = 504
+        self.assertFalse(self.replace())
+        self.assertEqual(self.link, "new-clip")
+        self.assertEqual(self.trashed, [])
+        self.assertIn("new-clip", _jobs["still"]["log"])
+
+    def test_changed_link_touches_nothing(self):
+        self.link = "another-clip"
+        self.assertFalse(self.replace())
+        self.assertFalse(do_strip_motion(self.env, "still", "old-clip", "motion.mp4", 100))
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.link, "another-clip")
 
     def test_duplicate_upload_does_not_modify_existing_clip(self):
         self.upload_status = "duplicate"

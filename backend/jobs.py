@@ -405,6 +405,26 @@ def fail_replacement(asset_id, log):
                           job.get("_out_path"))
 
 
+def _motion_link_error(env, image_id, reviewed_id):
+    """Why a still's motion link can't be acted on, or "" when it is still the one
+    this job was prepared and reviewed with. None is a link too: no motion video."""
+    detail = fetch_asset(env, image_id)
+    if not detail:
+        return "Could not read the photo's motion link, nothing was changed"
+    if (detail.get("livePhotoVideoId") or None) != (reviewed_id or None):
+        return "The motion video changed since the review, nothing was changed"
+    return ""
+
+
+def _trash_uploads(env, *asset_ids):
+    """Take uploads back after a later step failed. Returns what happened, naming
+    any that stayed so they can be found."""
+    left = [asset_id for asset_id in asset_ids if not trash_asset(env, asset_id)]
+    if left:
+        return f"could not trash the new upload, remove it by hand: {', '.join(left)}"
+    return "new upload moved to trash"
+
+
 def _drop_tag_scans():
     """Make browse scans that leave out tagged assets read the library again."""
     with _state_lock:
@@ -561,6 +581,9 @@ def do_strip_motion(env, image_id, video_id, name, video_size):
     if not video_id:
         return _replace_error(image_id, name, "MOTION", video_size, video_size, 0,
                               "No motion video linked")
+    error = _motion_link_error(env, image_id, video_id)
+    if error:
+        return _replace_error(image_id, name, "MOTION", video_size, video_size, 0, error)
     if not set_live_photo_link(env, image_id, None):
         return _replace_error(image_id, name, "MOTION", video_size, video_size, 0,
                               "Could not remove motion link")
@@ -591,6 +614,10 @@ def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
     if not out_path or not os.path.isfile(out_path):
         return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
                               "Compressed video missing", out_path)
+    error = _motion_link_error(env, image_id, old_video_id)
+    if error:
+        return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
+                              error, out_path)
 
     meta = get_asset_meta(env, old_video_id)
     new_id, status = upload_new_asset(env, out_path, video_name,
@@ -614,8 +641,13 @@ def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
     update_job(image_id, log="Linking new motion video…")
     emit_job_update(image_id)
     if not set_live_photo_link(env, image_id, new_id):
+        # A request that timed out may still have been applied. Trash the new clip
+        # only when the photo verifiably still points to the old one.
+        note = (f"check the uploaded clip {new_id} by hand"
+                if _motion_link_error(env, image_id, old_video_id)
+                else _trash_uploads(env, new_id))
         return _replace_error(image_id, video_name, "MOTION", old_size, new_size, savings,
-                              "Could not link new video", out_path)
+                              f"Could not link new video – {note}", out_path)
 
     update_job(image_id, log="Moving old video to trash…")
     emit_job_update(image_id)
