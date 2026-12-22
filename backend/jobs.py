@@ -672,48 +672,48 @@ def do_recompress_motion(env, image_id, old_video_id, out_path, video_name,
     return True
 
 
-def _read_jpeg_exif_segment(path):
-    """Return the raw APP1 'Exif' segment (marker+length+payload) of a JPEG, or
-    None. ffmpeg strips EXIF on re-encode, so we transplant it back afterwards
-    to keep capture date / GPS / camera / orientation."""
+_XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\0"
+# Marker and header of the segments that hold EXIF, XMP and IPTC.
+_JPEG_METADATA = ((0xE1, b"Exif\0\0"), (0xE1, _XMP_HEADER),
+                  (0xE1, b"http://ns.adobe.com/xmp/extension/\0"), (0xED, b"Photoshop 3.0\0"))
+
+
+def _read_jpeg_metadata(path):
+    """The raw EXIF, XMP and IPTC segments (marker+length+payload) of a JPEG, in
+    order. Empty for another format, None when the JPEG's headers can't be read."""
+    segments = []
     try:
         with open(path, "rb") as fh:
             if fh.read(2) != b"\xFF\xD8":          # SOI
-                return None
-            while True:
-                marker = fh.read(2)
-                if len(marker) < 2 or marker[0] != 0xFF:
+                return segments
+            while fh.read(1) == b"\xFF":
+                while (marker := fh.read(1)) == b"\xFF":  # fill bytes
+                    pass
+                if marker in (b"\xDA", b"\xD9"):    # SOS / EOI -> no more headers
+                    return segments
+                length = fh.read(2)
+                size = int.from_bytes(length, "big") - 2
+                payload = fh.read(max(size, 0))
+                if not marker or size < 0 or len(payload) < size:
                     return None
-                m = marker[1]
-                if m == 0xDA or m == 0xD9:          # SOS / EOI -> no more headers
-                    return None
-                length_bytes = fh.read(2)
-                if len(length_bytes) < 2:
-                    return None
-                seg_len = int.from_bytes(length_bytes, "big")
-                payload = fh.read(seg_len - 2)
-                if len(payload) < seg_len - 2:
-                    return None
-                if m == 0xE1 and payload[:6] == b"Exif\x00\x00":
-                    return marker + length_bytes + payload
+                if any(marker[0] == kind and payload.startswith(header)
+                       for kind, header in _JPEG_METADATA):
+                    segments.append(b"\xFF" + marker + length + payload)
     except OSError:
-        return None
+        pass
+    return None
 
 
-def _inject_jpeg_exif(path, exif_segment):
-    """Insert an APP1 'Exif' segment right after the SOI marker of a JPEG."""
-    if not exif_segment:
-        return False
+def _add_jpeg_metadata(path, segments):
+    """Insert raw segments right after the SOI marker of a JPEG and read them back."""
     try:
         with open(path, "rb") as fh:
             data = fh.read()
-        if data[:2] != b"\xFF\xD8":
-            return False
         with open(path, "wb") as fh:
-            fh.write(data[:2] + exif_segment + data[2:])
-        return True
+            fh.write(data[:2] + b"".join(segments) + data[2:])
     except OSError:
         return False
+    return _read_jpeg_metadata(path) == segments
 
 
 def _encode_ffmpeg_image(src, out, level, asset_id, pix_fmt="yuvj420p"):
@@ -793,7 +793,7 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id, pix_fmt="
         target_pct = 40.0
     target_size = old_size * (1.0 - target_pct / 100.0)
 
-    exif_segment = _read_jpeg_exif_segment(src)   # ffmpeg drops EXIF; re-add later
+    metadata = _read_jpeg_metadata(src)   # ffmpeg drops it; re-add later
 
     probe = out + ".probe.jpg"
 
@@ -808,7 +808,7 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id, pix_fmt="
                          lambda lvl, dst: _encode_sips_image(src, dst, lvl, asset_id), False))
 
     last_err = "Compression failed"
-    for name, levels, encode, needs_exif in attempts:
+    for name, levels, encode, needs_metadata in attempts:
         idx, err = _search_target_level(encode, levels, probe, target_size,
                                         asset_id, name)
         if idx is None:
@@ -822,8 +822,9 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id, pix_fmt="
         if not ok:
             last_err = err
             continue
-        if needs_exif and exif_segment:
-            _inject_jpeg_exif(out, exif_segment)
+        if needs_metadata and (metadata is None or not _add_jpeg_metadata(out, metadata)):
+            last_err = "The metadata could not be copied to the new file"
+            continue
         cleanup_temp(probe)
         new_size = os.path.getsize(out)
         achieved = (1.0 - new_size / old_size) * 100.0 if old_size else 0.0
@@ -849,15 +850,31 @@ def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0
                 return False, "JPEG XL requires JPEG file contents"
     except OSError as exc:
         return False, str(exc)
+    xmp_path = out + ".xmp"
     # High effort can take many minutes on a large photo. Like HandBrake, cjxl
     # has no time limit and stops when the job is cancelled.
     commands = [(build_cjxl_cmd(src, out, threads, distance=distance, effort=effort), None)]
     if pixels:
         commands[0][0].append("--container=1")  # exiftool only writes into a boxed file
+    elif distance > 0:
+        # cjxl carries over the EXIF of a JPEG it decodes, but not its XMP.
+        metadata = _read_jpeg_metadata(src)
+        if metadata is None:
+            return False, "Could not read the metadata of the original"
+        xmp = next((segment[4 + len(_XMP_HEADER):] for segment in metadata
+                    if segment[4:].startswith(_XMP_HEADER)), None)
+        if xmp:
+            try:
+                with open(xmp_path, "wb") as fh:
+                    fh.write(xmp)
+            except OSError as exc:
+                return False, str(exc)
+            commands[0][0].extend(["-x", f"xmp={xmp_path}"])
     if preview:
         commands.append((["djxl", out, image_preview_path(out)], 300))
     for cmd, timeout in commands:
         rc, output = run_killable(cmd, asset_id, timeout=timeout)
+        cleanup_temp(xmp_path)
         if rc != 0 or is_cancelled(asset_id):
             tail = [line for line in output.splitlines() if line.strip()]
             # Killed from outside, usually by the kernel when memory runs out. The

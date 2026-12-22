@@ -371,6 +371,41 @@ class ConversionJobTest(ConversionHarness):
         job = self.convert(source)
         self.assertEqual((job["status"], job["skip_reason"]), ("skipped", "thumbnail first"))
 
+    def tagged_jpeg(self):
+        """Capture date, GPS, title and caption outside EXIF, and an EXIF rotation."""
+        source = self.dir / "tagged.jpg"
+        make_image(source, size="320x240", pix_fmt="yuvj420p", extra=("-q:v", "2"))
+        tag(source, "-XMP-exif:DateTimeOriginal=2020:01:02 03:04:05", "-XMP-exif:GPSLatitude=38.7",
+            "-XMP-dc:Title=Lisbon", "-IPTC:Caption-Abstract=At the river", "-EXIF:Orientation#=6")
+        return source
+
+    def test_reencoded_jpeg_keeps_xmp_iptc_and_its_rotation(self):
+        out = self.converted(self.convert(self.tagged_jpeg(), photo_format="jpeg"))
+        self.assertEqual(exif(out, "XMP:DateTimeOriginal", "XMP:Title", "IPTC:Caption-Abstract",
+                              "EXIF:Orientation"),
+                         ["2020:01:02 03:04:05", "Lisbon", "At the river", "6"])
+        self.assertAlmostEqual(float(exif(out, "XMP:GPSLatitude")[0]), 38.7)
+        self.assertEqual(probe(out)[:2], (320, 240))
+        self.assertEqual(run("exiftool", "-a", "-Warning", str(out)), "")
+        self.assertEqual(out.read_bytes().count(b"Exif\0\0"), 1)
+
+    def test_lossy_jxl_from_a_jpeg_keeps_xmp(self):
+        job = self.convert(self.tagged_jpeg(), photo_jxl_distance=1)
+        out = self.converted(job)
+        self.assertFalse(job["pixel_path"])
+        self.assertEqual(exif(out, "XMP:DateTimeOriginal", "XMP:Title", "EXIF:Orientation"),
+                         ["2020:01:02 03:04:05", "Lisbon", "6"])
+        self.assertAlmostEqual(float(exif(out, "XMP:GPSLatitude")[0]), 38.7)
+        self.assertFalse(list(self.work.glob("*.xmp")))
+
+    def test_jpeg_whose_metadata_cannot_be_carried_over_fails(self):
+        for photo_format in ("jpeg", "jxl"):
+            with self.subTest(photo_format=photo_format), \
+                    patch.object(jobs, "_read_jpeg_metadata", return_value=None):
+                job = self.convert(self.tagged_jpeg(), photo_format=photo_format)
+                self.assertEqual(job["status"], "error")
+                self.assertIn("metadata", job["log"])
+
     def test_cancel_during_a_probe_ends_as_cancelled(self):
         """A real probe process is killed; the failed read must not pass for a skip."""
         real_run = state.run_killable
