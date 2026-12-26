@@ -49,6 +49,14 @@ class SearchPaginationTest(unittest.TestCase):
         self.assertNotIn("page", post.call_args.kwargs["json"])
         self.assertNotIn("albumIds", post.call_args.kwargs["json"])
 
+    def test_trash_is_excluded_unless_requested(self):
+        page = response({"assets": {"items": [], "nextCursor": None}})
+        for asset_filter, expected in (({}, {"eq": None}), ({"trashedAt": {"ne": None}}, {"ne": None})):
+            with self.subTest(asset_filter=asset_filter), patch.object(
+                    immich_api.requests, "post", return_value=page) as post:
+                immich_api.search_metadata_filtered(ENV, asset_filter)
+            self.assertEqual(post.call_args.kwargs["json"]["filter"]["trashedAt"], expected)
+
     def test_partial_cursor_results_fail(self):
         bad_pages = [
             response({}), response({"assets": {"items": [], "nextCursor": "next"}}),

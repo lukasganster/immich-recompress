@@ -534,7 +534,9 @@ def search_metadata_filtered(env, asset_filter, max_pages=100):
     The structured and legacy search request formats are mutually exclusive.
     Date-constrained scans use this helper so their requested constraints are
     never silently dropped when a server rejects the newer API shape.
+    Unlike the legacy search, Immich includes the trash unless told otherwise.
     """
+    asset_filter = {"trashedAt": {"eq": None}, **asset_filter}
     items, seen = [], set()
     cursor = None
     for _ in range(max_pages):
