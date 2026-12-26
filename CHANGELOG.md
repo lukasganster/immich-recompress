@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.7.0](https://github.com/lukasganster/immich-recompress/compare/v1.6.0...v1.7.0) (2026-12-26)
+
+### Features
+
+* **immich:** support Immich v4 ([18961c2](https://github.com/lukasganster/immich-recompress/commit/18961c2ca3a8bab653c8ae29853a4a9ab2d68d6b))
+* **browse:** exclude people from the people filter ([0ddb8a4](https://github.com/lukasganster/immich-recompress/commit/0ddb8a43d695438ce255de5b5a7973ae38205e3c))
+* **photos:** add configurable jpeg xl effort ([3e00a62](https://github.com/lukasganster/immich-recompress/commit/3e00a62244a5b6f906b38c69b57a98bde2cd939a))
+* **replace:** tag recompressed assets and filter them out ([f4ce801](https://github.com/lukasganster/immich-recompress/commit/f4ce80198f1e15df9aa5189cc2b7e193b9307788))
+
+### Bug Fixes
+
+* **browse:** leave trashed assets out of filtered lists ([6f00d25](https://github.com/lukasganster/immich-recompress/commit/6f00d257b1edf04ca4266a02a3c202efdecd19d9))
+
 ## [1.6.0](https://github.com/lukasganster/immich-recompress/compare/v1.5.0...v1.6.0) (2026-11-14)
 
 ### Features
