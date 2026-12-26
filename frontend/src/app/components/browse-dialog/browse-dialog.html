@@ -96,7 +96,7 @@
           <p class="hint">Optional. Dates use {{ localTimezone() }} and include both endpoints.</p>
           @if (dateError()) { <p class="error" role="alert">{{ dateError() }}</p> }
         </div>
-        <section class="flex flex-col gap-3" aria-label="Album, people and location filters">
+        <section class="flex flex-col gap-3" aria-label="Album, people, location and tag filters">
           <div class="flex items-baseline justify-between gap-3">
             <span class="section-label">Album and metadata</span>
             @if (hasMetadata()) {
@@ -104,7 +104,7 @@
             }
           </div>
           @if (!supportsMetadata()) {
-            <p class="hint">Album, people and location filters require Immich 3.2 or later. Wait for the server version to load or check your connection.</p>
+            <p class="hint">Album, people, location and tag filters require Immich 3.2 or later. Wait for the server version to load or check your connection.</p>
           } @else {
             @if (discoveryBusy()) { <p class="hint" role="status">Loading browse options...</p> }
             @if (discoveryError()) {
@@ -210,7 +210,23 @@
               </div>
             </details>
             </div>
-            <p class="hint">Optional. Album, people, location and dates are combined.</p>
+            <div class="flex flex-col gap-1">
+              <label class="flex min-w-0 cursor-pointer items-center gap-2.5 text-sm">
+                <input type="checkbox" id="browse-exclude-tagged" aria-describedby="browse-exclude-tagged-hint"
+                  [checked]="localMetadata().excludeTagged"
+                  (change)="setMetadata('excludeTagged', $any($event.target).checked)" />
+                <app-icon [path]="mdiTagOffOutline" [size]="18" class="text-muted" />
+                <span class="min-w-0 wrap-anywhere">Leave out assets tagged "{{ store.settings().tag_name }}"</span>
+              </label>
+              <p class="hint" id="browse-exclude-tagged-hint">
+                @if (store.settings().tag_replaced) {
+                  This is the tag that replaced videos and photos get. Change it in Compression settings under General.
+                } @else {
+                  Replaced videos and photos are not tagged at the moment. Turn that on in Compression settings under General.
+                }
+              </p>
+            </div>
+            <p class="hint">Optional. All filters are combined.</p>
           }
         </section>
       }

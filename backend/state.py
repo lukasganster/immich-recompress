@@ -27,11 +27,21 @@ class SchedulerState:
         self.sequence = count()
 
 
+class TaggingState:
+    """Guarded by `_state_lock`."""
+
+    def __init__(self):
+        # Bumped after each tagged replacement. Part of the cache key of browse
+        # scans that leave out tagged assets, so none of them outlives it.
+        self.version = 0
+
+
 # --- job / queue state ---
 _jobs = {}                      # asset_id -> job dict
 _queue_order = []               # list of asset_ids waiting / known
 _state_lock = threading.Lock()
 _scheduler = SchedulerState()
+_tagging = TaggingState()
 _job_updates = count(1)
 _server_session = uuid4().hex
 _csv_lock = threading.Lock()

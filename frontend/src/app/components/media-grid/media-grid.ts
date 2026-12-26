@@ -69,6 +69,9 @@ export class MediaGridComponent implements OnInit, OnDestroy {
   /** True while any asset request is pending, including a page/filter change. */
   readonly pageLoading = signal(false);
   private assetRequest: Subscription | null = null;
+  /** Tag left out of the last requested list, '' for none, null before the first request. */
+  private requestedTag: string | null = null;
+  private tagDebounce: ReturnType<typeof setTimeout> | null = null;
   private sortUnsubscribe: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeDebounce: ReturnType<typeof setTimeout> | null = null;
@@ -227,6 +230,18 @@ export class MediaGridComponent implements OnInit, OnDestroy {
   });
 
   constructor() {
+    // The tag filter follows the tag name in the settings. Changing the name there
+    // has to reload a list that leaves out the old one, once typing stops.
+    effect(() => {
+      const tag = this.store.excludedTag();
+      if (this.tagDebounce) clearTimeout(this.tagDebounce);
+      this.tagDebounce = setTimeout(() => {
+        if (!tag || this.requestedTag === null || tag === this.requestedTag) return;
+        this.store.page.set(1);
+        this.load();
+      }, 300);
+    });
+
     // Selected and hovered rows, as rules on the grid's own row keys. The
     // grid's default key is `${options.id}-${index in data}`, and the data
     // is store.videos() in order, so a row's key follows from its index.
@@ -264,6 +279,7 @@ export class MediaGridComponent implements OnInit, OnDestroy {
     this.sortUnsubscribe?.();
     this.resizeObserver?.disconnect();
     if (this.resizeDebounce) clearTimeout(this.resizeDebounce);
+    if (this.tagDebounce) clearTimeout(this.tagDebounce);
   }
 
   /**
@@ -401,12 +417,14 @@ export class MediaGridComponent implements OnInit, OnDestroy {
     // Abort a superseded page/filter request so a late response cannot replace
     // the data for the page the user most recently selected.
     this.assetRequest?.unsubscribe();
+    this.requestedTag = s.excludedTag();
     this.assetRequest = this.api.assets({
       page: s.page(), per_page: s.perPage(), sort: s.sort(), order: s.order(),
       media: s.media(), min_mb: s.effectiveMinMb(),
       codec: s.codec() || undefined, user: s.userFilter() || undefined,
       search: s.search() || undefined, keys: s.selectedKeys(),
       captureDates: s.captureDates(), metadata: s.metadata(),
+      excludeTag: this.requestedTag || undefined,
     }).subscribe({
       next: data => {
         s.videos.set(data.assets ?? []);

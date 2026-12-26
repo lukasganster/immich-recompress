@@ -22,6 +22,8 @@ export interface MetadataFilter {
   city: string;
   state: string;
   country: string;
+  /** Leave out assets with the tag from the compression settings. */
+  excludeTagged: boolean;
 }
 
 export interface BrowseOption {
@@ -32,7 +34,9 @@ export interface BrowseOption {
 }
 
 export function emptyMetadataFilter(): MetadataFilter {
-  return { albumId: '', personIds: [], excludedPersonIds: [], city: '', state: '', country: '' };
+  return {
+    albumId: '', personIds: [], excludedPersonIds: [], city: '', state: '', country: '', excludeTagged: false,
+  };
 }
 
 export interface VideoSummary {
@@ -209,6 +213,9 @@ export interface Settings {
   motion_action: string;
   skip_codecs: string;
   min_savings: number;
+  /** Put `tag_name` on every replaced video and photo in Immich. */
+  tag_replaced: boolean;
+  tag_name: string;
   replace: boolean;
   confirm: boolean;
 }

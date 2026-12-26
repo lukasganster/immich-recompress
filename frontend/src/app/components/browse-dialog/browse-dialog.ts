@@ -17,6 +17,7 @@ import {
   mdiMinus,
   mdiMotionPlayOutline,
   mdiPlus,
+  mdiTagOffOutline,
   mdiVideoOutline,
 } from '@mdi/js';
 import { IconComponent } from '../icon/icon';
@@ -48,6 +49,7 @@ export class BrowseDialogComponent implements OnDestroy {
   readonly mdiMinus = mdiMinus;
   readonly mdiMotionPlayOutline = mdiMotionPlayOutline;
   readonly mdiPlus = mdiPlus;
+  readonly mdiTagOffOutline = mdiTagOffOutline;
   readonly mdiVideoOutline = mdiVideoOutline;
 
   open = signal(false);
@@ -97,7 +99,7 @@ export class BrowseDialogComponent implements OnDestroy {
   });
   readonly hasMetadata = computed(() => {
     const m = this.localMetadata();
-    return !!(m.albumId || this.chosenPeople().length || m.city || m.state || m.country);
+    return !!(m.albumId || this.chosenPeople().length || m.city || m.state || m.country || m.excludeTagged);
   });
   /** A closed section still says what it is filtering by. */
   readonly albumSummary = computed(() => {

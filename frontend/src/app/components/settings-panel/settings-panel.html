@@ -7,6 +7,9 @@
     @if (skipSummary; as skip) {
       <dt class="text-muted">Skip</dt><dd class="m-0 min-w-0 text-right font-medium wrap-anywhere">{{ skip }}</dd>
     }
+    @if (s.tag_replaced) {
+      <dt class="text-muted">Tag</dt><dd class="m-0 min-w-0 text-right font-medium wrap-anywhere">{{ s.tag_name }}</dd>
+    }
     <dt class="text-muted">Mode</dt>
     <dd class="m-0 min-w-0 text-right font-medium wrap-anywhere" [class.text-danger]="s.replace && !s.confirm">{{ modeSummary }}</dd>
   </dl>
@@ -262,6 +265,31 @@
                   [ngModel]="s.confirm" (ngModelChange)="update({confirm: $event})" />
               </div>
             </div>
+
+            <div class="field">
+              <div class="toggle">
+                <label for="setTagReplaced">Tag recompressed assets</label>
+                <input type="checkbox" role="switch" class="switch" id="setTagReplaced"
+                  aria-describedby="tagReplacedHelp"
+                  [ngModel]="s.tag_replaced" (ngModelChange)="onTagReplaced($event)" />
+              </div>
+              <small id="tagReplacedHelp">Adds a tag in Immich to every replaced video and photo. Select media can
+                leave out assets with this tag. Live Photos are not tagged when their motion video is recompressed,
+                because Immich could then link the photo to the original motion video again.</small>
+            </div>
+
+            @if (s.tag_replaced) {
+              <div class="field">
+                <label for="setTagName">Tag name</label>
+                <input #tagName id="setTagName" type="text" autocomplete="off" [attr.maxlength]="maxTagName"
+                  aria-describedby="tagNameHelp tagNameStatus" [attr.aria-invalid]="tagNameProblem() ? 'true' : null"
+                  [ngModel]="s.tag_name" (ngModelChange)="onTagName($event)"
+                  (blur)="tagName.value = s.tag_name" />
+                <small id="tagNameHelp">Created in Immich if it does not exist. Use "/" for nested tags,
+                  for example Media/Recompressed.</small>
+                <small id="tagNameStatus" aria-live="polite">{{ tagNameProblem() }}</small>
+              </div>
+            }
           </div>
         </details>
       </div>

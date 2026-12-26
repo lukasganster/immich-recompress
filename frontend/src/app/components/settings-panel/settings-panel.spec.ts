@@ -213,6 +213,110 @@ describe('Compression settings summary', () => {
   });
 });
 
+describe('Tagging', () => {
+  beforeEach(() => TestBed.configureTestingModule({
+    imports: [SettingsPanelComponent],
+    providers: [provideHttpClient(), provideHttpClientTesting()],
+  }));
+
+  it('is off by default and shows the tag name once enabled', async () => {
+    const fixture = TestBed.createComponent(SettingsPanelComponent);
+    const store = TestBed.inject(StoreService);
+    store.settings.update(s => ({ ...s, tag_replaced: false, tag_name: 'Recompressed' }));
+    fixture.componentInstance.show();
+    await fixture.whenStable();
+    const element: HTMLElement = fixture.nativeElement;
+    const summary = () => element.querySelector('section dl')!.textContent!;
+    const input = () => element.querySelector<HTMLInputElement>('#setTagName');
+    expect(element.querySelector<HTMLInputElement>('#setTagReplaced')!.checked).toBe(false);
+    expect(input()).toBeNull();
+    expect(summary()).not.toContain('Recompressed');
+
+    element.querySelector<HTMLInputElement>('#setTagReplaced')!.click();
+    await fixture.whenStable();
+    expect(store.settings().tag_replaced).toBe(true);
+    expect(input()!.value).toBe('Recompressed');
+    expect(summary()).toContain('Recompressed');
+    expect(fixture.componentInstance.generalSummary).toContain('tag "Recompressed"');
+  });
+
+  it('stores a clean name and restores the last one when the field is left empty', async () => {
+    const fixture = TestBed.createComponent(SettingsPanelComponent);
+    const store = TestBed.inject(StoreService);
+    store.settings.update(s => ({ ...s, tag_replaced: true, tag_name: 'Recompressed' }));
+    fixture.componentInstance.show();
+    await fixture.whenStable();
+    const input = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>('#setTagName')!;
+    for (const [entered, expected] of [[' Small ', 'Small'], ['Media/Small', 'Media/Small'], ['', 'Media/Small'], ['/', 'Media/Small']]) {
+      input.value = entered;
+      input.dispatchEvent(new Event('input'));
+      await fixture.whenStable();
+      input.dispatchEvent(new Event('blur'));
+      await fixture.whenStable();
+      expect(store.settings().tag_name).toBe(expected);
+      expect(input.value).toBe(expected);
+    }
+  });
+
+  it('refuses a pasted control character and says so', async () => {
+    const fixture = TestBed.createComponent(SettingsPanelComponent);
+    const store = TestBed.inject(StoreService);
+    store.settings.update(s => ({ ...s, tag_replaced: true, tag_name: 'Recompressed' }));
+    fixture.componentInstance.show();
+    await fixture.whenStable();
+    const element: HTMLElement = fixture.nativeElement;
+    const input = () => element.querySelector<HTMLInputElement>('#setTagName')!;
+    const status = () => element.querySelector('#tagNameStatus')!.textContent;
+    const enter = async (value: string) => {
+      input().value = value;
+      input().dispatchEvent(new Event('input'));
+      await fixture.whenStable();
+    };
+    expect(status()).toBe('');
+    await enter('Small\tfiles');
+    expect(store.settings().tag_name).toBe('Recompressed');
+    expect(status()).toBe('The tag name must not contain control characters.');
+    expect(input().getAttribute('aria-invalid')).toBe('true');
+    input().dispatchEvent(new Event('blur'));
+    await fixture.whenStable();
+    expect(input().value).toBe('Recompressed');
+    expect(status()).not.toBe('');
+
+    await enter('Small\tfiles');
+    // Settings also change on their own, for example when the encoder list arrives.
+    store.settings.update(s => ({ ...s, encoder: 'x264' }));
+    await fixture.whenStable();
+    expect(status()).not.toBe('');
+
+    await enter('Small files');
+    expect(store.settings().tag_name).toBe('Small files');
+    expect(status()).toBe('');
+    expect(input().hasAttribute('aria-invalid')).toBe(false);
+
+    await enter('a\tb');
+    fixture.componentInstance.open.set(false);
+    fixture.componentInstance.show();
+    await fixture.whenStable();
+    expect(status()).toBe('');
+
+    await enter('a\tb');
+    const toggle = element.querySelector<HTMLInputElement>('#setTagReplaced')!;
+    toggle.click();
+    await fixture.whenStable();
+    toggle.click();
+    await fixture.whenStable();
+    expect(status()).toBe('');
+  });
+
+  it('says that Live Photos are not tagged', async () => {
+    const fixture = TestBed.createComponent(SettingsPanelComponent);
+    fixture.componentInstance.show();
+    await fixture.whenStable();
+    expect((fixture.nativeElement as HTMLElement).querySelector('#tagReplacedHelp')!.textContent)
+      .toContain('Live Photos are not tagged');
+  });
+});
+
 describe('Server-wide concurrency', () => {
   beforeEach(() => TestBed.configureTestingModule({
     imports: [SettingsPanelComponent],

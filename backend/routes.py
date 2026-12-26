@@ -33,12 +33,13 @@ from backend.state import (
     _subscribers,
     _job_updates,
     _server_session,
+    _tagging,
     kill_proc,
 )
 from backend.db import db_delete_jobs
 from backend import scheduler, statuses
 from backend.immich_api import (
-    UUID_RE, asset_codec, collect_motion_photos, detect_immich_version,
+    UUID_RE, asset_codec, clean_tag_name, collect_motion_photos, detect_immich_version,
     env_for_asset_verified, env_for_key, fetch_asset, fetch_key_owners,
     fetch_users, immich_headers, motion_summary, norm_media, owner_name_for,
     paginate_summaries, search_metadata_all, video_summary,
@@ -316,7 +317,7 @@ def api_assets():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     if has_metadata and not supports_structured_search(env):
-        return jsonify({"error": "Album, people and location filters require a verified Immich 3.2+ server. Check /api/status or clear these filters."}), 400
+        return jsonify({"error": "Album, people, location and tag filters require a verified Immich 3.2+ server. Check /api/status or clear these filters."}), 400
 
     cache_key = (
         env["url"], tuple(api_keys), tuple(key_indices), media, min_bytes,
@@ -325,6 +326,8 @@ def api_assets():
         (capture_dates or {}).get("timezone"),
         metadata["album_id"], tuple(metadata["person_ids"]), tuple(metadata["exclude_person_ids"]),
         metadata["city"], metadata["state"], metadata["country"],
+        # A replacement tagged since the scan has to disappear from it.
+        metadata["exclude_tag"], _tagging.version if metadata["exclude_tag"] else None,
     )
     summaries = _cached_asset_summaries(cache_key)
     if summaries is not None:
@@ -737,6 +740,13 @@ def api_enqueue():
             or not isinstance(photo_jxl_effort, int)
             or not 1 <= photo_jxl_effort <= 9):
         return jsonify({"error": "JPEG XL effort must be a whole number from 1 to 9"}), 400
+    tag_replaced = body.get("tag_replaced", False)
+    if not isinstance(tag_replaced, bool):
+        return jsonify({"error": "tag_replaced must be true or false"}), 400
+    try:
+        tag_name = clean_tag_name(body.get("tag_name")) if tag_replaced else ""
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     params = {
         "media": default_media,
@@ -753,6 +763,7 @@ def api_enqueue():
         "motion_action": body.get("motion_action", "remove"),
         "skip_codecs": body.get("skip_codecs", "hevc,av1"),
         "min_savings": body.get("min_savings", 10),
+        "tag_name": tag_name,
         "replace": bool(body.get("replace", True)),
         "confirm": bool(body.get("confirm", True)),
         "download_only": bool(body.get("download_only", False)),
@@ -829,6 +840,7 @@ def _claim_confirmation(env_base, asset_id):
             return None, "Job not awaiting confirmation", 409
         media = job.get("media")
         key_idx = job.get("_key_idx", 0)
+        tag_name = job.get("tag_name", "")
         if media == "motionphoto":
             motion_action = job.get("motion_action", "remove")
             video_id = job.get("_video_id")
@@ -858,7 +870,7 @@ def _claim_confirmation(env_base, asset_id):
 
     if media != "motionphoto":
         work = partial(do_replace, env, asset_id, name, out_path, old_size,
-                       new_size, savings, codec, mime=mime)
+                       new_size, savings, codec, mime=mime, tag_name=tag_name)
     elif motion_action == "recompress":
         work = partial(do_recompress_motion, env, asset_id, video_id, out_path,
                        video_name, video_size, new_size, savings)

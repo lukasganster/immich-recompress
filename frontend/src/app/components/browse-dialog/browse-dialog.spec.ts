@@ -286,6 +286,40 @@ describe('BrowseDialogComponent', () => {
     expect(store.metadata()).toEqual(emptyMetadataFilter());
   });
 
+  it('applies, persists and clears the filter for tagged assets', () => {
+    store.settings.update(s => ({ ...s, tag_name: 'Small' }));
+    show();
+    const checkbox = () => fixture.nativeElement.querySelector('#browse-exclude-tagged') as HTMLInputElement;
+    expect(checkbox().checked).toBe(false);
+    expect(checkbox().closest('label')!.textContent).toContain('Leave out assets tagged "Small"');
+    checkbox().click();
+    expect(store.metadata().excludeTagged).toBe(false);
+    component.onApply();
+    expect(store.excludedTag()).toBe('Small');
+    store.metadata.set(emptyMetadataFilter());
+    store.loadFromStorage();
+    expect(store.metadata().excludeTagged).toBe(true);
+
+    show();
+    expect(checkbox().checked).toBe(true);
+    component.clearMetadata();
+    fixture.detectChanges();
+    expect(checkbox().checked).toBe(false);
+  });
+
+  it('cannot apply the tag filter before Immich 3.2', () => {
+    store.immichVersion.set('3.1.0');
+    store.metadata.set({ ...emptyMetadataFilter(), excludeTagged: true });
+    show();
+    expect(fixture.nativeElement.querySelector('#browse-exclude-tagged')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('tag filters require Immich 3.2');
+    component.onApply();
+    expect(component.open()).toBe(true);
+    component.clearMetadata();
+    component.onApply();
+    expect(component.open()).toBe(false);
+  });
+
   it('limits rendered people while preserving selection outside a search', () => {
     show();
     component.people.set(Array.from({ length: 75 }, (_, i) => ({ ...alex, id: `person-${i}`, name: `Person ${i}` })));
