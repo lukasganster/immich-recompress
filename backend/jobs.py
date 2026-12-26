@@ -292,6 +292,17 @@ def _progress_from_line(line):
     return _parse_pct(line)
 
 
+INACTIVITY_TIMEOUT_S = 90.0
+WATCHDOG_POLL_S = 5.0
+
+
+def _backend_error_name(cmd):
+    """Name the encoder backend that actually ran (FFmpeg AMF or HandBrakeCLI)."""
+    if cmd and cmd[0] == "ffmpeg":
+        return "FFmpeg error"
+    return "HandBrake error"
+
+
 def run_handbrake(cmd, asset_id, source_duration):
     """Run HandBrakeCLI, parsing progress from its output. Returns True on success.
 
@@ -311,22 +322,40 @@ def run_handbrake(cmd, asset_id, source_duration):
     register_proc(asset_id, proc)   # so a running encode can be killed/cancelled
 
     last_emit = 0.0
+    last_activity = time.monotonic()
     buf = ""
+    def _watchdog():
+        while proc.poll() is None:
+            time.sleep(WATCHDOG_POLL_S)
+            if time.monotonic() - last_activity > INACTIVITY_TIMEOUT_S:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+    import threading
+    threading.Thread(target=_watchdog, daemon=True).start()
     while True:
         ch = proc.stdout.read(1)
         if not ch:
             break
+        last_activity = time.monotonic()
         if ch in ("\r", "\n"):
             line = buf.strip()
             buf = ""
             if not line:
                 continue
             pct = _progress_from_line(line)
+            if pct is None and "time=" in line and source_duration and source_duration > 0:
+                tm = re.search(r"time=(\d+):(\d+):(\d+\.\d+)", line)
+                if tm:
+                    cur_s = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + float(tm.group(3))
+                    pct = min(99.9, max(0.0, cur_s / source_duration * 100.0))
             changes = {"log": line}
             if pct is not None:
                 changes["progress"] = round(pct, 1)
             update_job(asset_id, **changes)
-            now = time.time()
+            now = time.monotonic()
             if now - last_emit > 0.5:
                 emit_job_update(asset_id)
                 last_emit = now
@@ -345,7 +374,20 @@ def run_handbrake(cmd, asset_id, source_duration):
     proc.wait()
     unregister_proc(asset_id)
     emit_job_update(asset_id)
-    return proc.returncode == 0
+    ok = proc.returncode == 0
+    if (not ok and not is_cancelled(asset_id) and cmd and cmd[0] == "ffmpeg"
+            and "libx265" not in cmd):
+        fb_cmd = [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info",
+            "-i", cmd[cmd.index("-i") + 1], "-map_metadata", "0",
+            "-c:v", "libx265", "-crf", "26", "-preset", "fast",
+            "-pix_fmt", "yuv420p", "-c:a", "copy",
+            "-movflags", "+faststart+use_metadata_tags", cmd[-1],
+        ]
+        update_job(asset_id, progress=0.0, log="GPU fallback -> CPU libx265")
+        emit_job_update(asset_id)
+        return run_handbrake(fb_cmd, asset_id, source_duration)
+    return ok
 
 
 def cleanup_temp(*paths):
@@ -1069,7 +1111,7 @@ def process_motionphoto_job(env, asset_id, params):
         if cancelled or not ok or not os.path.isfile(out_path):
             _end_motion_job(asset_id, name, video_size,
                             "cancelled" if cancelled else "error",
-                            "Cancelled" if cancelled else "HandBrake error",
+                            "Cancelled" if cancelled else _backend_error_name(locals().get("cmd")),
                             src_path, out_path, backup_path)
             return
 
@@ -1263,7 +1305,7 @@ def process_job(asset_id: str, env: Optional[dict] = None) -> None:
     if not ok or not os.path.isfile(out_path):
         cancelled = is_cancelled(asset_id)
         update_job(asset_id, status="cancelled" if cancelled else "error",
-                   log="Cancelled" if cancelled else "HandBrake error")
+                   log="Cancelled" if cancelled else _backend_error_name(locals().get("cmd")))
         emit_job_update(asset_id)
         append_csv_log([utcnow_iso(), asset_id, name, src_codec or "",
                         old_size, None, None, "cancelled" if cancelled else "error"])

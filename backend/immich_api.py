@@ -196,7 +196,7 @@ def download_original(
         if is_cancelled(job_id):
             return False, "cancelled"
         try:
-            with requests.get(url, headers=headers, stream=True, timeout=300) as resp:
+            with requests.get(url, headers=headers, stream=True, timeout=(10, 45)) as resp:
                 if resp.status_code != 200:
                     reason = f"Immich HTTP {resp.status_code}"
                     if 400 <= resp.status_code < 500:

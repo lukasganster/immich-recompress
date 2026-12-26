@@ -143,6 +143,10 @@ ENCODER_CATALOG = [
     {"id": "vaapi_av1",  "hb": "vaapi_av1",  "label": "AV1 (VAAPI)",
      "hw": True,  "qmin": 60, "qmax": 160, "qdefault": 110, "qbetter": "low", "threadopt": None,
      "qterm": "QP", "qbands": (80, 92, 104, 116)},
+    {
+        "id": "vce_av1", "hb": "vce_av1", "label": "AV1 (AMD VCE)",
+        "hw": True, "qmin": 18, "qmax": 50, "qdefault": 32, "qbetter": "low",
+        "threadopt": None, "qterm": "CQ", "qbands": (24, 29, 34, 40)},
     {"id": "vce_h265",   "hb": "vce_h265",   "label": "HEVC (AMD VCE)",
      "hw": True,  "qmin": 18, "qmax": 40, "qdefault": 24, "qbetter": "low",  "threadopt": None,
      "qterm": "CQ", "qbands": _RF_BANDS},
@@ -187,15 +191,31 @@ def _handbrake_encoder_names():
     return frozenset(names)
 
 
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_encoder_names():
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return frozenset()
+    try:
+        out = subprocess.run([ff, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError):
+        return frozenset()
+    text = (out.stdout or "") + "\n" + (out.stderr or "")
+    return frozenset(name for name in ("hevc_amf", "av1_amf") if name in text)
+
+
 def available_encoders():
-    """Catalog entries (UI-facing fields) the running HandBrake build supports."""
+    """Catalog entries (UI-facing fields) the running HandBrake/FFmpeg build supports."""
     names = _handbrake_encoder_names()
+    ff_names = _ffmpeg_encoder_names()
+    amf_map = {"vce_h265": "hevc_amf", "vce_av1": "av1_amf"}
     return [
         {"id": e["id"], "label": e["label"], "hw": e["hw"],
          "qmin": e["qmin"], "qmax": e["qmax"], "qdefault": e["qdefault"],
          "qbetter": e["qbetter"], "qterm": e["qterm"], "qbands": list(e["qbands"]),
          "cores": bool(e["threadopt"])}
-        for e in ENCODER_CATALOG if e["hb"] in names
+        for e in ENCODER_CATALOG
+        if (amf_map[e["id"]] in ff_names if e["id"] in amf_map else e["hb"] in names)
     ]
 
 
@@ -213,11 +233,25 @@ def cpu_count():
 
 
 def build_handbrake_cmd(src, out, encoder, quality, preset, resolution="original", threads=None):
+    if encoder in ("vce_h265", "vce_av1"):
+        is_motion = "_motion_src" in os.path.basename(src) or "_motion_src" in os.path.basename(out)
+        if is_motion:
+            codec_args = ["-c:v", "libx265", "-crf", str(int(quality)),
+                          "-preset", "fast", "-pix_fmt", "yuv420p"]
+        else:
+            codec = "hevc_amf" if encoder == "vce_h265" else "av1_amf"
+            qvbr = max(1, min(51, 51 - int(quality)))
+            codec_args = ["-c:v", codec, "-rc", "qvbr", "-qvbr_quality_level", str(qvbr),
+                          "-quality", "quality", "-pix_fmt", "nv12"]
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "info",
+               "-i", src, "-map_metadata", "0"] + codec_args + ["-c:a", "copy"]
+        edge = RESOLUTION_LONG_EDGE.get(str(resolution))
+        if edge:
+            cmd += ["-vf", f"scale='if(gt(iw,ih),min({edge},iw),-2)':'if(gt(iw,ih),-2,min({edge},ih))'"]
+        cmd += ["-movflags", "+faststart+use_metadata_tags", out]
+        return cmd
     spec = encoder_spec(encoder)
-    cmd = ["HandBrakeCLI", "-i", src, "-o", out,
-           "-e", spec["hb"], "-q", str(quality)]
-    # Presets and CPU-thread caps only apply to the software encoders; hardware
-    # encoders ignore both (the GPU media engine does the work).
+    cmd = ["HandBrakeCLI", "-i", src, "-o", out, "-e", spec["hb"], "-q", str(quality)]
     if not spec["hw"] and preset:
         cmd += ["--encoder-preset", str(preset)]
     if not spec["hw"] and spec["threadopt"] and threads:
@@ -225,7 +259,6 @@ def build_handbrake_cmd(src, out, encoder, quality, preset, resolution="original
     edge = RESOLUTION_LONG_EDGE.get(str(resolution))
     if edge:
         cmd += ["--maxWidth", str(edge), "--maxHeight", str(edge)]
-    cmd += ["--optimize"]
     return cmd
 
 
