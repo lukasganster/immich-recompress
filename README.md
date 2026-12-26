@@ -28,6 +28,8 @@ Find the large videos and photos in your [Immich](https://immich.app/) library,
   and makes little difference in size. At positive distances, 8 and 9 can need
   several GB of memory for a large photo, and some photos get larger than at 7.
   Both JPEG XL modes skip non-JPEG originals and files below the minimum savings.
+- Optionally tag replaced videos and photos in Immich and leave tagged assets out
+  of later scans. See [Tagging recompressed assets](#tagging-recompressed-assets).
 - Strip the hidden motion video from Live Photos.
 - **Review** every result (size, savings, preview) before it replaces the original.
 - Queue with live download and encode progress, configurable parallel jobs and
@@ -141,6 +143,32 @@ Blocked jobs retain their priority while unrelated, eligible jobs can continue.
 Related Live Photo assets stay protected until their review is resolved.
 Active jobs and pending reviews remain in memory and are not resumed after
 a server restart; the concurrency setting and finished history are retained.
+
+### Tagging recompressed assets
+
+Turn on **Tag recompressed assets** under **Compression settings > General** to
+put a tag on every video and photo the app replaces. It is off by default. The
+tag name is `Recompressed` unless you change it, and `/` creates nested tags such
+as `Media/Recompressed`. The API key needs permission to read, create and assign
+tags.
+
+The replacement gets the tag together with the tags of the original. Skipped jobs
+and jobs that do not replace the original are not tagged. If tagging fails, the
+original is not moved to the trash. Assets that had no tags before take a few
+seconds longer, or more on a busy server, because the app waits until Immich has
+processed the tag before it goes on.
+
+Live Photos are not tagged when their motion video is recompressed. The photo
+itself is not replaced, and tagging it can make Immich link it to the original
+motion video in the trash again.
+
+To hide these assets later, tick **Leave out assets tagged "Recompressed"** in
+**Select media**. This needs Immich 3.2 or later, like the album, people and
+location filters. The tag is looked up by its full name in each selected library,
+and assets you tagged yourself are left out too. A parent tag such as `Media` also
+leaves out assets tagged with its children, such as `Media/Recompressed`. The
+motion video of a tagged Live Photo is left out of the video list as well. Assets
+that were recompressed while the setting was off do not carry the tag.
 
 ## Hardware acceleration
 

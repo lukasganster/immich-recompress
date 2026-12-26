@@ -6,7 +6,7 @@ import requests
 
 from backend.config import HTTP_TIMEOUT, USER_CACHE_TTL
 from backend.immich_api import (
-    UUID_RE, StructuredSearchError, env_for_key, fetch_asset, fetch_key_owners,
+    UUID_RE, StructuredSearchError, clean_tag_name, env_for_key, fetch_asset, fetch_key_owners,
     immich_headers, motion_summary, search_metadata_filtered, video_summary,
 )
 
@@ -28,10 +28,11 @@ def metadata_filters(args):
         raise ValueError("The same person cannot be both included and excluded.")
     filters["person_ids"] = people
     filters["exclude_person_ids"] = excluded
+    filters["exclude_tag"] = clean_tag_name(args["exclude_tag"]) if "exclude_tag" in args else ""
     return filters
 
 
-def build_filter(media, metadata, capture_dates=None):
+def build_filter(media, metadata, capture_dates=None, exclude_tag_ids=None):
     """Compose Immich structured conditions, with date bounds on the still."""
     result = {"type": {"eq": "VIDEO" if media == "video" else "IMAGE"}}
     if media == "motionphoto":
@@ -49,6 +50,8 @@ def build_filter(media, metadata, capture_dates=None):
         for bound, field in (("start", "gte"), ("end", "lt")):
             if capture_dates[bound]:
                 result["takenAt"][field] = capture_dates[bound]
+    if exclude_tag_ids:
+        result["tagIds"] = {"none": exclude_tag_ids}
     return result
 
 
@@ -116,21 +119,31 @@ def discover(env, key_indices, kind, search=""):
     return result
 
 
-def _clips_showing(env, key_indices, person_ids):
-    """Return the ids of Live Photo clips whose still shows any of these people.
+def _clips_of_stills(env, key_indices, conditions):
+    """Return the ids of Live Photo clips whose still meets any of the conditions.
 
-    The video list holds the hidden clips too, but only the still has faces. A
-    clip stays listed while its still is in the trash, so look there as well.
-    The list's own date and album filters describe the clip, not its still, and
-    must not narrow this search. Immich never returns locked stills here."""
+    The video list holds the hidden clips too, but only the still has faces and
+    tags. A clip stays listed while its still is in the trash, so look there as
+    well. The list's own date and album filters describe the clip, not its still,
+    and must not narrow this search. Immich never returns locked stills here."""
     clips = set()
     for idx in key_indices:
         for trashed in ({"eq": None}, {"ne": None}):
             stills = {"type": {"eq": "IMAGE"}, "isMotion": {"eq": True},
-                      "personIds": {"any": person_ids}, "trashedAt": trashed}
+                      "or": conditions, "trashedAt": trashed}
             clips.update(still.get("livePhotoVideoId")
                          for still in search_metadata_filtered(env_for_key(env, idx), stills))
     return clips
+
+
+def find_tag(env, name):
+    """Return the id of the key owner's tag with this full name, or None.
+
+    Not cached: the first tagged replacement creates the tag."""
+    tags = _get(env, "/api/tags")
+    if not isinstance(tags, list) or any(not isinstance(tag, dict) for tag in tags):
+        raise StructuredSearchError("Immich returned invalid browse metadata.")
+    return next((tag.get("id") for tag in tags if tag.get("value") == name), None)
 
 
 def collect_filtered(env, key_indices, media, metadata, capture_dates,
@@ -156,22 +169,39 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
             raise ValueError("A selected person is unavailable. Clear it or choose another person.")
         if any(pid not in people for pid in metadata["exclude_person_ids"]):
             raise ValueError("An excluded person is unavailable. Clear it or choose another person.")
+    tag_ids = []
+    if metadata["exclude_tag"]:
+        # A tag belongs to one user, so every library has its own id for the name,
+        # or none if it has nothing to leave out. The selected keys are enough,
+        # because assets of other owners are dropped below.
+        found = {find_tag(env_for_key(env, idx), metadata["exclude_tag"]) for idx in key_indices}
+        tag_ids = sorted(found - {None})
     collected = {}
     for idx in scan_keys:
-        # Exclusions stay on every key, also on one that does not know the person:
-        # a shared album or a partner can return another library's asset, and Immich
-        # matches the ids against the asset's faces no matter whose person it is.
+        # Exclusions stay on every key, also on one that does not know the person or
+        # tag: a shared album or a partner can return another library's asset, and
+        # Immich matches the ids against the asset no matter whose person or tag it is.
         scoped = dict(metadata)
         if metadata["person_ids"]:
             scoped["person_ids"] = [pid for pid in metadata["person_ids"] if idx in people[pid]]
             if not scoped["person_ids"]:
                 continue
-        for asset in search_metadata_filtered(env_for_key(env, idx), build_filter(media, scoped, capture_dates)):
+        for asset in search_metadata_filtered(env_for_key(env, idx), build_filter(
+                media, scoped, capture_dates, tag_ids)):
             owner_id = asset.get("ownerId")
             if not owner_id:
                 raise StructuredSearchError("Immich omitted asset ownership from a filtered result.")
             if owner_id in owner_keys:
                 collected[asset["id"]] = (asset, owner_keys[owner_id])
+    motion_clips = {}
+    narrowed = capture_dates or any(
+        metadata[field] for field in ("album_id", "person_ids", "city", "state", "country"))
+    if media == "motionphoto" and not narrowed:
+        # Nearly every Live Photo matches, so read the clips in bulk.
+        for idx in key_indices:
+            for clip in search_metadata_filtered(env_for_key(env, idx), {
+                    "type": {"eq": "VIDEO"}, "visibility": {"eq": "hidden"}}):
+                motion_clips[clip["id"]] = clip
     summaries, assignments = [], {}
     clip_keys = set()
     for aid, (asset, idx) in collected.items():
@@ -180,7 +210,7 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
         key_env = env_for_key(env, idx)
         if media == "motionphoto":
             vid = asset.get("livePhotoVideoId")
-            clip = fetch_asset(key_env, vid) if vid else None
+            clip = motion_clips.get(vid) or (fetch_asset(key_env, vid) if vid else None)
             size = ((clip or {}).get("exifInfo") or {}).get("fileSizeInByte") or (clip or {}).get("fileSizeInByte")
             if not clip or size is None:
                 raise StructuredSearchError("Could not read a matching Live Photo's motion clip through its owner's key.")
@@ -203,8 +233,10 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
         assignments[aid] = idx
         if asset.get("visibility") == "hidden":
             clip_keys.add(idx)
-    if metadata["exclude_person_ids"] and clip_keys:
-        clips = _clips_showing(env, sorted(clip_keys), metadata["exclude_person_ids"])
+    excluded = [{field: {"any": ids}} for field, ids in (
+        ("personIds", metadata["exclude_person_ids"]), ("tagIds", tag_ids)) if ids]
+    if excluded and clip_keys:
+        clips = _clips_of_stills(env, sorted(clip_keys), excluded)
         summaries = [summary for summary in summaries if summary["id"] not in clips]
         assignments = {aid: idx for aid, idx in assignments.items() if aid not in clips}
     return summaries, assignments

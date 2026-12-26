@@ -187,6 +187,30 @@ describe('StoreService', () => {
     }
   });
 
+  it('does not tag by default, also with settings saved by older versions', () => {
+    expect(store.settings()).toMatchObject({ tag_replaced: false, tag_name: 'Recompressed' });
+    for (const saved of [{ quality: 28 }, { tag_replaced: 'yes', tag_name: ' ' }, { tag_name: 5 }]) {
+      localStorage.setItem('immich_settings', JSON.stringify(saved));
+      store.loadFromStorage();
+      expect(store.settings()).toMatchObject({ tag_replaced: false, tag_name: 'Recompressed' });
+    }
+    store.settings.update(s => ({ ...s, tag_replaced: true, tag_name: 'Media/Small' }));
+    store.saveSettings();
+    store.settings.update(s => ({ ...s, tag_replaced: false, tag_name: 'x' }));
+    store.loadFromStorage();
+    expect(store.settings()).toMatchObject({ tag_replaced: true, tag_name: 'Media/Small' });
+  });
+
+  it('names the left-out tag in the filter description and follows the setting', () => {
+    expect(store.excludedTag()).toBe('');
+    expect(store.metadataDescription()).toBe('');
+    store.metadata.update(m => ({ ...m, city: 'Vienna', excludeTagged: true }));
+    expect(store.excludedTag()).toBe('Recompressed');
+    expect(store.metadataDescription()).toBe('Vienna · Without tag "Recompressed"');
+    store.settings.update(s => ({ ...s, tag_name: 'Small' }));
+    expect(store.excludedTag()).toBe('Small');
+  });
+
   it('keeps JPEG as the default and exposes JPEG XL tool availability', () => {
     expect(store.settings().photo_format).toBe('jpeg');
     store.applyCapabilities({ encoders: [], cpu_count: 2, jpeg_xl: true });

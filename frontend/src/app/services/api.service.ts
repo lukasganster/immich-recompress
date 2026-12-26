@@ -23,6 +23,7 @@ export class ApiService {
     page: number; per_page: number; sort: SortField; order: SortOrder;
     media: MediaType; min_mb: number; codec?: string; user?: string; search?: string;
     keys?: number[]; captureDates?: CaptureDateFilter; metadata?: MetadataFilter;
+    excludeTag?: string;
   }): Observable<VideosResponse> {
     const p: Record<string, string> = {
       page: String(params.page), per_page: String(params.per_page),
@@ -38,6 +39,7 @@ export class ApiService {
     if (params.captureDates && (params.captureDates.dateFrom || params.captureDates.dateTo)) {
       p['timezone'] = params.captureDates.timezone;
     }
+    if (params.excludeTag) p['exclude_tag'] = params.excludeTag;
     if (params.metadata?.albumId) p['album_id'] = params.metadata.albumId;
     for (const field of ['city', 'state', 'country'] as const) {
       if (params.metadata?.[field]) p[field] = params.metadata[field];

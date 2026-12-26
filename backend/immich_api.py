@@ -328,17 +328,42 @@ def get_asset_tag_ids(env, asset_id):
     return []
 
 
-def copy_asset_tags(env, source_id, target_id):
-    """Replicate the source asset's tags onto the target via bulkTagAssets.
+MAX_TAG_NAME = 100
 
-    copyAsset does NOT carry tags, so we copy them explicitly. Both assets live
-    on the same Immich instance, so we reuse the existing tag IDs directly.
-    Returns True on success, and True when the source has no tags (nothing to do)."""
-    tag_ids = get_asset_tag_ids(env, source_id)
-    if not tag_ids:
-        return True
+
+def clean_tag_name(value):
+    """Return a tag name as Immich stores it, or raise ValueError.
+
+    Immich splits the name on "/" into nested tags and drops empty levels."""
+    if not isinstance(value, str):
+        raise ValueError("The tag name must be text.")
+    name = "/".join(part.strip() for part in value.split("/") if part.strip())
+    if not name:
+        raise ValueError("Enter a tag name.")
+    if len(name) > MAX_TAG_NAME:
+        raise ValueError(f"The tag name can have at most {MAX_TAG_NAME} characters.")
+    if any(ord(char) < 32 for char in name):
+        raise ValueError("The tag name must not contain control characters.")
+    return name
+
+
+def upsert_tag(env, name):
+    """Return the id of the key owner's tag, creating it if needed, or None."""
+    headers = {**immich_headers(env), "Content-Type": "application/json"}
+    try:
+        r = requests.put(f"{env['url']}/api/tags", headers=headers,
+                         json={"tags": [name]}, timeout=HTTP_TIMEOUT)
+        tags = r.json() if r.status_code in (200, 201) else None
+    except (requests.RequestException, ValueError):
+        return None
+    tag = tags[0] if isinstance(tags, list) and tags else None
+    return tag.get("id") if isinstance(tag, dict) else None
+
+
+def add_asset_tags(env, asset_id, tag_ids):
+    """Attach existing tags to an asset via bulkTagAssets. Returns True/False."""
     url = f"{env['url']}/api/tags/assets"
-    payload = {"assetIds": [target_id], "tagIds": tag_ids}
+    payload = {"assetIds": [asset_id], "tagIds": tag_ids}
     headers = {**immich_headers(env), "Content-Type": "application/json"}
     try:
         r = requests.put(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
@@ -347,10 +372,25 @@ def copy_asset_tags(env, source_id, target_id):
         return False
 
 
-def copy_asset_metadata(env, source_id, target_id):
+def copy_asset_tags(env, source_id, target_id, extra_tag_id=None):
+    """Replicate the source asset's tags onto the target via bulkTagAssets.
+
+    copyAsset does NOT carry tags, so we copy them explicitly. Both assets live
+    on the same Immich instance, so we reuse the existing tag IDs directly.
+    `extra_tag_id` goes into the same request, because every tag request makes
+    Immich write the sidecar again. Returns True on success, and True when there
+    are no tags (nothing to do)."""
+    tag_ids = get_asset_tag_ids(env, source_id)
+    if extra_tag_id and extra_tag_id not in tag_ids:
+        tag_ids.append(extra_tag_id)
+    return not tag_ids or add_asset_tags(env, target_id, tag_ids)
+
+
+def copy_asset_metadata(env, source_id, target_id, extra_tag_id=None):
     """Copy albums / favorite / shared links / stack / sidecar from the old asset
     (source) to the new one (target) via copyAsset, then copy tags separately
-    (copyAsset does not carry tags). Returns True only if both steps succeed."""
+    (copyAsset does not carry tags), adding `extra_tag_id` if given. Returns True
+    only if both steps succeed."""
     url = f"{env['url']}/api/assets/copy"
     payload = {"sourceId": source_id, "targetId": target_id,
                "sharedLinks": True, "albums": True, "sidecar": True,
@@ -362,7 +402,7 @@ def copy_asset_metadata(env, source_id, target_id):
             return False
     except requests.RequestException:
         return False
-    return copy_asset_tags(env, source_id, target_id)
+    return copy_asset_tags(env, source_id, target_id, extra_tag_id)
 
 
 def trash_asset(env, asset_id):

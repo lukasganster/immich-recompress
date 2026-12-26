@@ -26,6 +26,7 @@ from backend.state import (
     _subscribers,
     _job_updates,
     _server_session,
+    _tagging,
     is_cancelled,
     register_proc,
     unregister_proc,
@@ -41,6 +42,7 @@ from backend.immich_api import (
     env_for_asset_verified, env_for_key, fetch_asset, get_asset_meta,
     get_asset_tag_ids, immich_headers, probe_original_codec, set_live_photo_link,
     trash_asset, update_asset, upload_new_asset,
+    add_asset_tags, upsert_tag,
 )
 
 def broadcast(event, data):
@@ -93,6 +95,7 @@ def new_job(asset_id, params):
         "motion_action": params.get("motion_action", "remove"),
         "skip_codecs": params.get("skip_codecs", "hevc,av1"),
         "min_savings": params.get("min_savings", 10),
+        "tag_name": params.get("tag_name", ""),  # empty: do not tag
         "replace": params.get("replace", True),
         "download_only": params.get("download_only", False),
         "backup_dir": params.get("backup_dir") or BACKUP_DIR,
@@ -402,13 +405,65 @@ def fail_replacement(asset_id, log):
                           job.get("_out_path"))
 
 
+def _drop_tag_scans():
+    """Make browse scans that leave out tagged assets read the library again."""
+    with _state_lock:
+        _tagging.version += 1
+
+
+TAG_POLL_SECONDS = 1.0
+TAG_QUIET_SECONDS = 5.0
+TAG_TIMEOUT_SECONDS = 180.0
+
+
+def _wait_for_upload(env, asset_id):
+    """Wait until Immich has read a new asset's file. Returns True/False."""
+    started = time.monotonic()
+    while time.monotonic() - started < TAG_TIMEOUT_SECONDS:
+        if (fetch_asset(env, asset_id).get("exifInfo") or {}).get("modifyDate"):
+            return True
+        time.sleep(TAG_POLL_SECONDS)
+    return False
+
+
+def _tag_and_wait(env, asset_id, tag_id):
+    """Tag an asset and wait until Immich is done with it. Returns an error, or
+    None on success.
+
+    A new tag makes Immich write the sidecar and then read the asset's metadata
+    again. Another sidecar write at the same time can lose the tag, date and
+    location. The API does not say when this is over, only that the asset was
+    updated. So this waits for an update and then until no more follow, for longer
+    on a slow server."""
+    asset = fetch_asset(env, asset_id)
+    updated_at = asset.get("updatedAt")
+    if not updated_at:
+        return "Could not read the asset to tag"
+    if not add_asset_tags(env, asset_id, [tag_id]):
+        return "Could not tag the asset"
+    started = last_change = time.monotonic()
+    quiet = None
+    while time.monotonic() - started < TAG_TIMEOUT_SECONDS:
+        time.sleep(TAG_POLL_SECONDS)
+        asset = fetch_asset(env, asset_id)
+        now = time.monotonic()
+        if asset.get("updatedAt") not in (None, updated_at):
+            updated_at, last_change = asset["updatedAt"], now
+            quiet = quiet or max(TAG_QUIET_SECONDS, 2 * (now - started))
+        elif asset and quiet and now - last_change >= quiet:
+            if any(tag.get("id") == tag_id for tag in asset.get("tags") or []):
+                return None
+            return "Immich did not keep the tag"
+    return "Immich did not finish tagging in time, the asset may still get the tag"
+
+
 def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec,
-               mime="video/mp4"):
+               mime="video/mp4", tag_name=""):
     """Replace an asset using Immich's current workflow (replaceAsset is deprecated):
 
       1. upload the compressed file as a NEW asset,
       2. copy metadata (albums / favorite / shared links / stack / sidecar) from
-         the old asset to it via copyAsset,
+         the old asset to it via copyAsset, and its tags plus `tag_name` if set,
       3. restore the original capture date and location on the new asset,
       4. move the OLD asset to the trash (recoverable for the retention period).
 
@@ -427,6 +482,12 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
     if not capture_fields:
         return _replace_error(asset_id, name, codec, old_size, new_size, savings,
                               "Could not read original capture date", out_path)
+    # Before the upload, so a failure leaves no second copy in the library.
+    tag_id = upsert_tag(env, tag_name) if tag_name else None
+    if tag_name and not tag_id:
+        return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                              f'Could not find or create the tag "{tag_name}" in Immich. '
+                              "Nothing uploaded, original kept", out_path)
     new_id, status = upload_new_asset(env, out_path, name,
                                       meta.get("fileCreatedAt"),
                                       meta.get("fileModifiedAt"), mime)
@@ -443,10 +504,24 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
 
     update_job(asset_id, log="Copying metadata (albums, favorite, …)…")
     emit_job_update(asset_id)
-    if not copy_asset_metadata(env, asset_id, new_id):
+    # An original with tags already causes one tag request, which takes the new tag
+    # along. Without tags it would be an extra sidecar write next to the one for
+    # date and location below, and the two must not overlap.
+    tag_alone = tag_id and not get_asset_tag_ids(env, asset_id)
+    if not copy_asset_metadata(env, asset_id, new_id, None if tag_alone else tag_id):
         # New asset exists but metadata copy failed — leave the original intact.
         return _replace_error(asset_id, name, codec, old_size, new_size, savings,
                               "Metadata copy failed – new asset created, original kept", out_path)
+    if tag_alone:
+        update_job(asset_id, log="Tagging the new asset, waiting for Immich to finish…")
+        emit_job_update(asset_id)
+        error = ("Immich did not read the new asset in time" if not _wait_for_upload(env, new_id)
+                 else _tag_and_wait(env, new_id, tag_id))
+        if error:
+            return _replace_error(asset_id, name, codec, old_size, new_size, savings,
+                                  f"{error}. New asset created, original kept", out_path)
+    if tag_id:
+        _drop_tag_scans()
 
     update_job(asset_id, log="Restoring capture date and location…")
     emit_job_update(asset_id)
@@ -460,6 +535,8 @@ def do_replace(env, asset_id, name, out_path, old_size, new_size, savings, codec
     if not trash_asset(env, asset_id):
         return _replace_error(asset_id, name, codec, old_size, new_size, savings,
                               "Could not move original to trash", out_path)
+    if tag_id:
+        _drop_tag_scans()  # again, for a scan that ran before the original was gone
 
     # Before "done": a finished job can be cleared, which would lose the path.
     discard_backup(asset_id)
@@ -963,7 +1040,7 @@ def process_image_job(env, asset_id, params):
         return
 
     do_replace(env, asset_id, upload_name, out_path, old_size, new_size,
-               savings, src_fmt, mime=output_mime)
+               savings, src_fmt, mime=output_mime, tag_name=params.get("tag_name", ""))
 
 
 def _end_motion_job(asset_id, name, video_size, status, log, *temp_paths):
@@ -1339,7 +1416,7 @@ def process_job(asset_id: str, env: Optional[dict] = None) -> None:
         return
 
     do_replace(env, asset_id, name, out_path, old_size, new_size,
-               savings, src_codec)
+               savings, src_codec, tag_name=params.get("tag_name", ""))
 
 
 def _non_negative_int(value: object) -> int:

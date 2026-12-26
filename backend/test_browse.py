@@ -9,6 +9,7 @@ from werkzeug.datastructures import MultiDict
 
 from backend import browse, immich_api, routes
 from backend.immich_api import StructuredSearchError
+from backend.jobs import _drop_tag_scans
 from backend.state import _asset_key_map
 
 ALBUM = "10000000-0000-4000-8000-000000000001"
@@ -16,6 +17,8 @@ PERSON_A = "20000000-0000-4000-8000-000000000001"
 PERSON_B = "20000000-0000-4000-8000-000000000002"
 ASSET_A = "30000000-0000-4000-8000-000000000001"
 ASSET_B = "30000000-0000-4000-8000-000000000002"
+TAG_A = "40000000-0000-4000-8000-000000000001"
+TAG_B = "40000000-0000-4000-8000-000000000002"
 ENV = {"url": "https://immich.test", "api_keys": ["reader", "owner"], "api_key": "reader"}
 OWNERS = [{"key_idx": 0, "id": "user-a"}, {"key_idx": 1, "id": "user-b"}]
 
@@ -34,7 +37,8 @@ def asset(aid=ASSET_A, owner="user-b", size=500):
 
 
 def filters(**values):
-    return {"album_id": "", "person_ids": [], "exclude_person_ids": [], "city": "", "state": "", "country": "", **values}
+    return {"album_id": "", "person_ids": [], "exclude_person_ids": [], "city": "", "state": "", "country": "",
+            "exclude_tag": "", **values}
 
 
 class SearchPaginationTest(unittest.TestCase):
@@ -132,7 +136,7 @@ class MetadataBrowseTest(unittest.TestCase):
                                   "country": {"eq": "Austria"}, "takenAt": {"gte": "start", "lt": "end"}})
         for query in ({"album_id": "bad"}, {"person_id": ""}, {"person_id": "bad"},
                       {"exclude_person_id": ""}, {"exclude_person_id": "bad"},
-                      {"person_id": PERSON_A, "exclude_person_id": PERSON_A}):
+                      {"person_id": PERSON_A, "exclude_person_id": PERSON_A}, {"exclude_tag": " "}):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 browse.metadata_filters(MultiDict(query))
 
@@ -243,6 +247,64 @@ class MetadataBrowseTest(unittest.TestCase):
         ), self.assertRaises(StructuredSearchError):
             self.collect(filters(city="Vienna"), media="motionphoto")
 
+    def exclude_tagged(self, libraries, metadata=None, **kwargs):
+        """Run a scan against {api_key: (tags by full name, [(asset, tag ids)])}."""
+        self.searches = []
+
+        def get(env, path, params=None):
+            self.assertEqual(path, "/api/tags")
+            return [{"id": tag_id, "name": value.split("/")[-1], "value": value}
+                    for value, tag_id in libraries[env["api_key"]][0].items()]
+
+        def search(env, asset_filter):
+            self.searches.append((env["api_key"], asset_filter))
+            excluded = set(asset_filter.get("tagIds", {}).get("none", []))
+            return [item for item, tags in libraries[env["api_key"]][1] if not excluded & set(tags)]
+
+        with patch.object(browse, "_get", side_effect=get), patch.object(
+                browse, "search_metadata_filtered", side_effect=search):
+            summaries, assignments = self.collect(
+                {**filters(exclude_tag="Recompressed"), **(metadata or {})}, **kwargs)
+        self.assertEqual({summary["id"] for summary in summaries}, set(assignments))
+        return assignments
+
+    def test_every_key_leaves_out_the_tag_of_every_library(self):
+        # The first key also returns the other library's assets, as with a shared album.
+        tagged, untagged = asset(ASSET_A), asset(ASSET_B)
+        libraries = {"reader": ({"Recompressed": TAG_B}, [(tagged, [TAG_A]), (untagged, [])]),
+                     "owner": ({"Recompressed": TAG_A}, [(tagged, [TAG_A]), (untagged, [])])}
+        for album_keys in ([0, 1], [0]):
+            with self.subTest(album_keys=album_keys), patch.object(
+                    browse, "discover", return_value=[{"id": ALBUM, "key_indices": album_keys}]):
+                self.assertEqual(self.exclude_tagged(libraries, {"album_id": ALBUM}), {ASSET_B: 1})
+            self.assertEqual([(key, asset_filter["tagIds"]) for key, asset_filter in self.searches],
+                             [(ENV["api_keys"][idx], {"none": [TAG_A, TAG_B]}) for idx in album_keys])
+
+    def test_a_library_without_the_tag_is_still_scanned(self):
+        libraries = {"reader": ({"Media/Recompressed": TAG_B}, [(asset(ASSET_A, "user-a"), [TAG_B])]),
+                     "owner": ({"Recompressed": TAG_A}, [(asset(ASSET_B), [TAG_A])])}
+        self.assertEqual(self.exclude_tagged(libraries), {ASSET_A: 0})
+        self.assertEqual([asset_filter["tagIds"] for _, asset_filter in self.searches], [{"none": [TAG_A]}] * 2)
+        self.assertEqual(self.exclude_tagged(libraries, keys=[0]), {ASSET_A: 0})
+        self.assertNotIn("tagIds", self.searches[0][1])
+
+    def test_unreadable_tags_fail_the_scan(self):
+        for tags in (StructuredSearchError("no permission"), {"message": "x"}, ["x"]):
+            with self.subTest(tags=tags), patch.object(browse, "_get", side_effect=[tags]), patch.object(
+                    browse, "search_metadata_filtered") as search, self.assertRaises(StructuredSearchError):
+                self.collect(filters(exclude_tag="Recompressed"))
+            search.assert_not_called()
+
+    def test_live_photo_clips_are_read_in_bulk_when_only_the_tag_is_filtered(self):
+        still = {**asset(), "type": "IMAGE", "livePhotoVideoId": ASSET_B}
+        with patch.object(browse, "_get", return_value=[]), patch.object(
+                browse, "search_metadata_filtered", side_effect=[[still], [asset(ASSET_B, size=600)]]
+        ) as search, patch.object(browse, "fetch_asset") as fetch:
+            summaries, _ = self.collect(filters(exclude_tag="Recompressed"), media="motionphoto", keys=[1])
+        self.assertEqual(summaries[0]["size"], 600)
+        self.assertEqual(search.call_args.args[1], {"type": {"eq": "VIDEO"}, "visibility": {"eq": "hidden"}})
+        fetch.assert_not_called()
+
     def test_owner_verification_does_not_accept_shared_readability(self):
         with patch.object(immich_api, "fetch_key_owners", return_value=OWNERS), patch.object(
             immich_api, "fetch_asset", return_value=asset()
@@ -340,7 +402,7 @@ class ExcludePeopleTest(unittest.TestCase):
 
 
 class ExcludedLivePhotoClipTest(unittest.TestCase):
-    """The video list holds the hidden clips of Live Photos, but the people are
+    """The video list holds the hidden clips of Live Photos, but people and tags are
     on the stills, which can differ from their clip in date, album and trash."""
 
     ALEX, ROBIN = PERSON_A, "20000000-0000-4000-8000-000000000003"
@@ -354,6 +416,7 @@ class ExcludedLivePhotoClipTest(unittest.TestCase):
         "ben-alex": ("user-b", {BEN_ALEX}, False),
         "ben-nobody": ("user-b", set(), False),
     }
+    TAGS = {"alice-robin": TAG_A, "alice-trashed": TAG_A, "ben-nobody": TAG_B}
     PEOPLE = [{"id": ALEX, "key_indices": [0]}, {"id": ROBIN, "key_indices": [0]}, {"id": BEN_ALEX, "key_indices": [1]}]
 
     def setUp(self):
@@ -362,6 +425,7 @@ class ExcludedLivePhotoClipTest(unittest.TestCase):
             (browse, "fetch_key_owners", {"return_value": OWNERS}),
             (browse, "discover", {"side_effect": lambda env, keys, kind: self.PEOPLE if kind == "people"
                                   else [{"id": ALBUM, "key_indices": [0, 1]}]}),
+            (browse, "find_tag", {"side_effect": lambda env, name: {"reader": TAG_A, "owner": TAG_B}[env["api_key"]]}),
             (browse, "search_metadata_filtered", {"side_effect": self.search}),
             (immich_api, "owner_name_for", {"return_value": "Owner"}),
         ):
@@ -379,9 +443,11 @@ class ExcludedLivePhotoClipTest(unittest.TestCase):
         if "takenAt" in asset_filter or "albumIds" in asset_filter:
             return []
         in_trash = asset_filter.get("trashedAt", {"eq": None}) == {"ne": None}
+        wanted = {field: set(ids["any"]) for branch in asset_filter["or"] for field, ids in branch.items()}
         return [{**asset(name, owner), "type": "IMAGE", "livePhotoVideoId": "clip-" + name}
                 for name, (owner, people, trashed) in self.STILLS.items()
-                if owner == user and trashed == in_trash and people & set(asset_filter["personIds"]["any"])]
+                if owner == user and trashed == in_trash and (
+                    people & wanted.get("personIds", set()) or self.TAGS.get(name) in wanted.get("tagIds", ()))]
 
     def clips(self, *excluded, dates=None, min_bytes=0, user="", search="", codec="", **metadata):
         summaries, assignments = browse.collect_filtered(
@@ -396,6 +462,14 @@ class ExcludedLivePhotoClipTest(unittest.TestCase):
 
     def test_a_still_in_the_trash_still_counts(self):
         self.assertNotIn("alice-trashed", self.clips(self.ALEX))
+
+    def test_clips_of_tagged_stills_go_in_every_library(self):
+        self.assertEqual(self.clips(exclude_tag="Recompressed"), ["alice-alex", "alice-nobody", "ben-alex"])
+
+    def test_one_lookup_covers_people_and_tag(self):
+        self.assertEqual(self.clips(self.BEN_ALEX, exclude_tag="Recompressed"), ["alice-alex", "alice-nobody"])
+        # Once per library for stills in the timeline and once for the trash.
+        self.assertEqual(self.lookups, ["reader", "reader", "owner", "owner"])
 
     def test_date_and_album_of_the_list_do_not_narrow_the_lookup(self):
         expected = ["alice-nobody", "alice-robin", "ben-alex", "ben-nobody"]
@@ -458,6 +532,23 @@ class BrowseRoutesTest(unittest.TestCase):
             self.client.get(f"/api/assets?exclude_person_id={PERSON_B}&exclude_person_id={PERSON_A}")
             self.assertEqual(collect.call_count, 4)
         self.assertEqual(collect.call_args.args[3], filters(exclude_person_ids=[PERSON_A, PERSON_B]))
+    def test_tag_filter_needs_structured_search_and_its_own_fresh_cache_entry(self):
+        with patch.object(routes, "supports_structured_search", return_value=False):
+            result = self.client.get("/api/assets?exclude_tag=Recompressed")
+            self.assertEqual(result.status_code, 400)
+            self.assertIn("3.2", result.get_json()["error"])
+        summary = {"id": ASSET_A, "name": "holiday", "size": 500, "potential": 100}
+        with patch.object(routes, "collect_filtered", return_value=([summary], {ASSET_A: 1})) as collect:
+            for query, scans in (("exclude_tag=Recompressed", 1), ("exclude_tag=%20Recompressed", 1),
+                                 ("exclude_tag=Small", 2), ("city=Vienna", 3)):
+                self.client.get("/api/assets?" + query)
+                self.assertEqual(collect.call_count, scans, query)
+            self.assertEqual(collect.call_args_list[0].args[3]["exclude_tag"], "Recompressed")
+            _drop_tag_scans()
+            self.client.get("/api/assets?city=Vienna")
+            self.assertEqual(collect.call_count, 3)
+            self.client.get("/api/assets?exclude_tag=Recompressed")
+            self.assertEqual(collect.call_count, 4)
 
     def test_failed_scan_is_not_cached_or_published_as_success(self):
         for error, status in ((StructuredSearchError("scan failed"), 502), (ValueError("stale filter"), 400)):

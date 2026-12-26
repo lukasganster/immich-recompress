@@ -78,7 +78,7 @@ class PhotoOutputTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         replace.assert_called_once()
         self.assertEqual(replace.call_args.args[2:4], ("holiday.jxl", str(self.output)))
-        self.assertEqual(replace.call_args.kwargs, {"mime": "image/jxl"})
+        self.assertEqual(replace.call_args.kwargs, {"mime": "image/jxl", "tag_name": ""})
 
     def test_automatic_replacement_uploads_jxl_and_records_backup(self):
         job = self.process(confirm=False)

@@ -6,6 +6,7 @@ import { IconComponent } from '../icon/icon';
 import { StoreService } from '../../services/store.service';
 import { QueueSyncService } from '../../services/queue-sync.service';
 import { EncoderInfo, Settings } from '../../models/api.models';
+import { cleanTagName, MAX_TAG_NAME, tagNameError } from '../../utils/tag-name';
 import { codecLabel } from '../../utils/codec-label';
 import { qualityBands, qualityLabel, qualityTerm } from '../../utils/quality-scale';
 
@@ -27,9 +28,13 @@ export class SettingsPanelComponent {
   private readonly concurrencyModel = viewChild<NgModel>('concurrencyModel');
 
   readonly mdiClose = mdiClose;
+  readonly maxTagName = MAX_TAG_NAME;
 
   /** Whether the edit dialog is open. */
   readonly open = signal(false);
+
+  /** Why the last entered tag name was not stored, '' when it was. */
+  readonly tagNameProblem = signal('');
 
   /** Photo section starts open when its alert would otherwise stay hidden.
    *  Read once per opening, so choosing JPEG does not collapse the section. */
@@ -37,6 +42,7 @@ export class SettingsPanelComponent {
 
   show(): void {
     this.expandPhoto.set(this.jxlBlocked);
+    this.tagNameProblem.set('');
     this.open.set(true);
   }
 
@@ -80,6 +86,18 @@ export class SettingsPanelComponent {
     if (value !== null && Number.isFinite(value)) {
       this.update({ photo_jxl_effort: Math.min(9, Math.max(1, Math.round(value))) });
     }
+  }
+
+  onTagReplaced(enabled: boolean): void {
+    this.update({ tag_replaced: enabled });
+    this.tagNameProblem.set('');
+  }
+
+  /** Keep the last usable name while the entered one is not. */
+  onTagName(value: string): void {
+    const problem = tagNameError(value);
+    if (!problem) this.update({ tag_name: cleanTagName(value) });
+    this.tagNameProblem.set(problem);
   }
 
   /** Switching encoders changes the quality scale, so reset quality to the new
@@ -135,7 +153,8 @@ export class SettingsPanelComponent {
   }
 
   get generalSummary(): string {
-    return `${this.modeSummary} · min. ${this.s.min_savings}% savings`;
+    const tag = this.s.tag_replaced ? ` · tag "${this.s.tag_name}"` : '';
+    return `${this.modeSummary} · min. ${this.s.min_savings}% savings${tag}`;
   }
 
   /** Codecs on the skip list, e.g. "HEVC, AV1"; empty when nothing is skipped. */

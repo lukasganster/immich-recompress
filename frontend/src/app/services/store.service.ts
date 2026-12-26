@@ -4,6 +4,7 @@ import {
   Settings, SortField, SortOrder, SseJobUpdate, User, VideoSummary, JobsResponse,
 } from '../models/api.models';
 import { rfEquivalent } from '../utils/quality-scale';
+import { cleanTagName, DEFAULT_TAG_NAME } from '../utils/tag-name';
 import { BUSY, DONE, SUCCEEDED, TERMINAL, WAITING } from '../utils/job-status';
 
 const LS_BROWSE = 'immich_browse';
@@ -83,8 +84,11 @@ export class StoreService {
       ids.length ? `${ids.length} ${ids.length === 1 ? 'person' : 'people'} ${state}` : '';
     return [m.albumId ? 'Album selected' : '',
       people(m.personIds, 'selected'), people(m.excludedPersonIds, 'excluded'),
-      m.city, m.state, m.country].filter(Boolean).join(' · ');
+      m.city, m.state, m.country,
+      this.excludedTag() ? `Without tag "${this.excludedTag()}"` : ''].filter(Boolean).join(' · ');
   });
+  /** Name of the tag the browse list leaves out, '' when that filter is off. */
+  readonly excludedTag = computed(() => this.metadata().excludeTagged ? this.settings().tag_name : '');
   readonly captureDateFrom = signal('');
   readonly captureDateTo = signal('');
   readonly captureTimezone = signal(browserTimezone());
@@ -149,6 +153,8 @@ export class StoreService {
     motion_action: 'remove',
     skip_codecs: 'hevc,av1',
     min_savings: 10,
+    tag_replaced: false,
+    tag_name: DEFAULT_TAG_NAME,
     replace: true,
     confirm: true,
   });
@@ -281,6 +287,7 @@ export class StoreService {
           city: typeof m.city === 'string' ? m.city : '',
           state: typeof m.state === 'string' ? m.state : '',
           country: typeof m.country === 'string' ? m.country : '',
+          excludeTagged: m.excludeTagged === true,
         });
       }
       // Only the fixed steps are restored. A remembered "show everything" size
@@ -309,6 +316,8 @@ export class StoreService {
           || saved.photo_jxl_effort < 1 || saved.photo_jxl_effort > 9) {
           saved.photo_jxl_effort = 7;
         }
+        saved.tag_replaced = saved.tag_replaced === true;
+        saved.tag_name = cleanTagName(saved.tag_name) || DEFAULT_TAG_NAME;
         this.settings.update(s => ({ ...s, ...saved }));
       }
     } catch { /* ignore */ }
