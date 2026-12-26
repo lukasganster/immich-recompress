@@ -57,6 +57,15 @@ class SearchPaginationTest(unittest.TestCase):
                 immich_api.search_metadata_filtered(ENV, asset_filter)
             self.assertEqual(post.call_args.kwargs["json"]["filter"]["trashedAt"], expected)
 
+    def test_assets_without_extracted_metadata_are_left_out(self):
+        pending = {**asset(ASSET_B), "exifInfo": None}
+        with patch.object(immich_api.requests, "post", side_effect=[
+            response({"assets": {"items": [pending], "nextCursor": "next"}}),
+            response({"assets": {"items": [asset()], "nextCursor": None}}),
+        ]):
+            result = immich_api.search_metadata_filtered(ENV, {})
+        self.assertEqual([item["id"] for item in result], [ASSET_A])
+
     def test_partial_cursor_results_fail(self):
         bad_pages = [
             response({}), response({"assets": {"items": [], "nextCursor": "next"}}),
@@ -267,6 +276,97 @@ class BrowseRoutesTest(unittest.TestCase):
                 self.assertEqual(result.status_code, status)
                 self.assertNotIn("assets", result.get_json())
                 self.assertFalse(routes._asset_cache)
+
+
+class UnfilteredScanTest(unittest.TestCase):
+    """The default lists on both search generations, down to the request bodies."""
+
+    TRASH = {"trashedAt": {"eq": None}}
+    MOTION_CLIP = {**asset(ASSET_B, size=700), "type": "VIDEO"}
+
+    def setUp(self):
+        app = Flask(__name__)
+        app.register_blueprint(routes.bp)
+        self.client = app.test_client()
+        map_before = dict(_asset_key_map)
+        self.addCleanup(lambda: (_asset_key_map.clear(), _asset_key_map.update(map_before)))
+        env = {**ENV, "api_keys": ["owner"], "api_key": "owner"}
+        self.bodies = []
+        for target, name, kwargs in (
+            (routes, "get_env", {"return_value": env}),
+            (routes, "fetch_users", {"return_value": []}),
+            (immich_api, "owner_name_for", {"return_value": "Owner"}),
+            (immich_api, "fetch_asset", {"return_value": self.MOTION_CLIP}),
+            (immich_api.requests, "get", {"side_effect": self.version_response}),
+            (immich_api.requests, "post", {"side_effect": self.search}),
+        ):
+            mock = patch.object(target, name, **kwargs)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def version_response(self, url, **kwargs):
+        self.assertTrue(url.endswith("/api/server/version"))
+        if self.version is None:
+            raise requests.ConnectionError()
+        major, minor, patch_level = self.version
+        return response({"major": major, "minor": minor, "patch": patch_level})
+
+    def search(self, url, json, **kwargs):
+        self.bodies.append(json)
+        if "hidden" in str(json):
+            item = self.MOTION_CLIP
+        elif "isMotion" in str(json):
+            item = {**asset(), "type": "IMAGE", "livePhotoVideoId": ASSET_B}
+        else:
+            item = asset()
+        token = "nextCursor" if "filter" in json else "nextPage"
+        return response({"assets": {"items": [item], token: None}})
+
+    def scan(self, version, query):
+        routes._asset_cache.clear()
+        self.version, self.bodies = version, []
+        result = self.client.get("/api/assets?min_mb=0&" + query)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual([item["id"] for item in result.get_json()["assets"]], [ASSET_A])
+        return self.bodies
+
+    def test_structured_search_from_3_2_on(self):
+        video, image = {"type": {"eq": "VIDEO"}}, {"type": {"eq": "IMAGE"}}
+        expected = {
+            "video": [video],
+            "image": [image],
+            "motionphoto": [{**video, "visibility": {"eq": "hidden"}}, {**image, "isMotion": {"eq": True}}],
+        }
+        for version in ((3, 2, 0), (3, 4, 3), (4, 0, 1)):
+            for media, asset_filters in expected.items():
+                with self.subTest(version=version, media=media):
+                    self.assertEqual(self.scan(version, f"media={media}&user=user-b"), [
+                        {"filter": {**self.TRASH, **asset_filter}, "withExif": True, "size": 1000}
+                        for asset_filter in asset_filters])
+
+    def test_page_based_search_before_3_2(self):
+        common = {"withExif": True, "page": 1, "size": 1000}
+        expected = {
+            "video": [{"type": "VIDEO"}],
+            "image": [{"type": "IMAGE"}],
+            "motionphoto": [{"type": "VIDEO", "visibility": "hidden"}, {"type": "IMAGE", "isMotion": True}],
+        }
+        # An unknown version must not break the list: 3.x and 4.x both accept this form.
+        for version in ((3, 0, 0), (3, 1, 0), None):
+            for media, bodies in expected.items():
+                with self.subTest(version=version, media=media):
+                    self.assertEqual(self.scan(version, f"media={media}&user=user-b"),
+                                     [{**common, **body} for body in bodies])
+
+    def test_capture_dates_on_live_photos_skip_the_clip_scan(self):
+        dates = "&date_from=2024-01-01&date_to=2024-01-01&timezone=UTC"
+        self.assertEqual(self.scan((4, 0, 1), "media=motionphoto" + dates), [{
+            "filter": {**self.TRASH, "type": {"eq": "IMAGE"}, "isMotion": {"eq": True},
+                       "takenAt": {"gte": "2024-01-01T00:00:00Z", "lt": "2024-01-02T00:00:00Z"}},
+            "withExif": True, "size": 1000}])
+        self.assertEqual(self.scan((3, 1, 0), "media=motionphoto" + dates), [{
+            "type": "IMAGE", "isMotion": True, "withExif": True, "page": 1, "size": 1000,
+            "takenAfter": "2024-01-01T00:00:00Z", "takenBefore": "2024-01-01T23:59:59.999999Z"}])
 
 
 if __name__ == "__main__":

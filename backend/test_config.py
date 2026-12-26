@@ -1,9 +1,12 @@
 import unittest
 from unittest.mock import patch
 
+from werkzeug.datastructures import MultiDict
+
+from backend.browse import build_filter, metadata_filters
 from backend.config import parse_duration
 from backend.immich_api import search_metadata_filtered, supports_structured_search
-from backend.routes import _legacy_capture_filter, _normalise_capture_dates, _structured_capture_filter
+from backend.routes import _legacy_capture_filter, _normalise_capture_dates
 
 
 class ParseDurationTest(unittest.TestCase):
@@ -27,7 +30,7 @@ class CaptureDateFilterTest(unittest.TestCase):
         self.assertEqual(capture_dates["start"], "2024-03-30T23:00:00Z")
         self.assertEqual(capture_dates["end"], "2024-03-31T22:00:00Z")
         self.assertEqual(capture_dates["legacy_end"], "2024-03-31T21:59:59.999999Z")
-        self.assertEqual(_structured_capture_filter("VIDEO", capture_dates), {
+        self.assertEqual(build_filter("video", metadata_filters(MultiDict()), capture_dates), {
             "type": {"eq": "VIDEO"},
             "takenAt": {
                 "gte": "2024-03-30T23:00:00Z",
@@ -55,7 +58,8 @@ class CaptureDateFilterTest(unittest.TestCase):
             def json(self):
                 return {"assets": {"items": self.items, "nextCursor": self.cursor}}
 
-        responses = [Response([{"id": "first"}], "cursor-2"), Response([{"id": "second"}])]
+        responses = [Response([{"id": "first", "exifInfo": {"fileSizeInByte": 1}}], "cursor-2"),
+                     Response([{"id": "second", "exifInfo": {"fileSizeInByte": 1}}])]
         with patch("backend.immich_api.requests.post", side_effect=responses) as post:
             items = search_metadata_filtered(
                 {"url": "https://immich.test", "api_key": "key"},
@@ -82,10 +86,11 @@ class CaptureDateFilterTest(unittest.TestCase):
         })
 
     def test_structured_search_requires_immich_3_2_or_newer(self):
-        with patch("backend.immich_api.detect_immich_version", return_value="3.1.0"):
-            self.assertFalse(supports_structured_search({}))
-        with patch("backend.immich_api.detect_immich_version", return_value="3.2.0"):
-            self.assertTrue(supports_structured_search({}))
+        for version, supported in (("3.0.0", False), ("3.1.0", False), ("3.2.0", True),
+                                   ("3.4.3", True), ("4.0.1", True), (None, False)):
+            with self.subTest(version=version), patch(
+                    "backend.immich_api.detect_immich_version", return_value=version):
+                self.assertEqual(supports_structured_search({}), supported)
 
 if __name__ == "__main__":
     unittest.main()
