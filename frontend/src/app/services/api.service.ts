@@ -43,7 +43,11 @@ export class ApiService {
       if (params.metadata?.[field]) p[field] = params.metadata[field];
     }
     return this.http.get<VideosResponse>('/api/assets', {
-      params: { ...p, ...(params.metadata?.personIds.length ? { person_id: params.metadata.personIds } : {}) },
+      params: {
+        ...p,
+        ...(params.metadata?.personIds.length ? { person_id: params.metadata.personIds } : {}),
+        ...(params.metadata?.excludedPersonIds.length ? { exclude_person_id: params.metadata.excludedPersonIds } : {}),
+      },
     });
   }
 

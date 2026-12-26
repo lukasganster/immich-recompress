@@ -79,8 +79,10 @@ export class StoreService {
   readonly metadata = signal<MetadataFilter>(emptyMetadataFilter());
   readonly metadataDescription = computed(() => {
     const m = this.metadata();
+    const people = (ids: string[], state: string) =>
+      ids.length ? `${ids.length} ${ids.length === 1 ? 'person' : 'people'} ${state}` : '';
     return [m.albumId ? 'Album selected' : '',
-      m.personIds.length ? `${m.personIds.length} ${m.personIds.length === 1 ? 'person' : 'people'} selected` : '',
+      people(m.personIds, 'selected'), people(m.excludedPersonIds, 'excluded'),
       m.city, m.state, m.country].filter(Boolean).join(' · ');
   });
   readonly captureDateFrom = signal('');
@@ -269,9 +271,12 @@ export class StoreService {
       }
       if (b.metadata && typeof b.metadata === 'object') {
         const m = b.metadata;
+        const strings = (value: unknown): string[] =>
+          Array.isArray(value) ? value.filter(id => typeof id === 'string') : [];
         this.metadata.set({
           albumId: typeof m.albumId === 'string' ? m.albumId : '',
-          personIds: Array.isArray(m.personIds) ? m.personIds.filter((id: unknown) => typeof id === 'string') : [],
+          personIds: strings(m.personIds),
+          excludedPersonIds: strings(m.excludedPersonIds),
           city: typeof m.city === 'string' ? m.city : '',
           state: typeof m.state === 'string' ? m.state : '',
           country: typeof m.country === 'string' ? m.country : '',

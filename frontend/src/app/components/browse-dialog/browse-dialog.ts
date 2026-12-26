@@ -14,6 +14,7 @@ import {
   mdiImageOutline,
   mdiLinkVariant,
   mdiMapMarkerOutline,
+  mdiMinus,
   mdiMotionPlayOutline,
   mdiPlus,
   mdiVideoOutline,
@@ -44,6 +45,7 @@ export class BrowseDialogComponent implements OnDestroy {
   readonly mdiImageOutline = mdiImageOutline;
   readonly mdiLinkVariant = mdiLinkVariant;
   readonly mdiMapMarkerOutline = mdiMapMarkerOutline;
+  readonly mdiMinus = mdiMinus;
   readonly mdiMotionPlayOutline = mdiMotionPlayOutline;
   readonly mdiPlus = mdiPlus;
   readonly mdiVideoOutline = mdiVideoOutline;
@@ -60,6 +62,8 @@ export class BrowseDialogComponent implements OnDestroy {
   localMetadata = signal<MetadataFilter>(emptyMetadataFilter());
   albumSearch = signal('');
   peopleSearch = signal('');
+  /** Which list a click on a person changes. Both lists stay visible on the chips. */
+  peopleMode = signal<'include' | 'exclude'>('include');
   albums = signal<BrowseOption[]>([]);
   people = signal<BrowseOption[]>([]);
   albumsBusy = signal(false);
@@ -75,25 +79,35 @@ export class BrowseDialogComponent implements OnDestroy {
   readonly matchingPeople = computed(() => this.people().filter(p =>
     p.name.toLocaleLowerCase().includes(this.peopleSearch().trim().toLocaleLowerCase())));
   readonly filteredPeople = computed(() => this.matchingPeople().slice(0, 50));
+  /** People the filter depends on, included or excluded. */
+  private readonly chosenPeople = computed(() =>
+    [...this.localMetadata().personIds, ...this.localMetadata().excludedPersonIds]);
+  private readonly personMissing = computed(() =>
+    this.chosenPeople().some(id => !this.people().some(p => p.id === id)));
   readonly selectedAlbumAvailable = computed(() => this.albums().some(a => a.id === this.localMetadata().albumId));
   readonly unavailable = computed(() => {
     const m = this.localMetadata();
     return (!!m.albumId && !this.albumsBusy() && !this.albumError() && !this.selectedAlbumAvailable()) ||
-      (!this.peopleBusy() && !this.peopleError() && m.personIds.some(id => !this.people().some(p => p.id === id)));
+      (!this.peopleBusy() && !this.peopleError() && this.personMissing());
   });
   readonly discoveryBlocked = computed(() => {
     const m = this.localMetadata();
     return (!!m.albumId && (this.albumsBusy() || !!this.albumError() || !this.selectedAlbumAvailable())) ||
-      (!!m.personIds.length && (this.peopleBusy() || !!this.peopleError() || m.personIds.some(id => !this.people().some(p => p.id === id))));
+      (!!this.chosenPeople().length && (this.peopleBusy() || !!this.peopleError() || this.personMissing()));
   });
   readonly hasMetadata = computed(() => {
     const m = this.localMetadata();
-    return !!(m.albumId || m.personIds.length || m.city || m.state || m.country);
+    return !!(m.albumId || this.chosenPeople().length || m.city || m.state || m.country);
   });
   /** A closed section still says what it is filtering by. */
   readonly albumSummary = computed(() => {
     const id = this.localMetadata().albumId;
     return id ? this.albums().find(a => a.id === id)?.name ?? 'Saved album' : '';
+  });
+  readonly peopleSummary = computed(() => {
+    const m = this.localMetadata();
+    return [m.personIds.length ? `${m.personIds.length} selected` : '',
+      m.excludedPersonIds.length ? `${m.excludedPersonIds.length} excluded` : ''].filter(Boolean).join(', ');
   });
   readonly locationSummary = computed(() => {
     const m = this.localMetadata();
@@ -123,9 +137,27 @@ export class BrowseDialogComponent implements OnDestroy {
     this.localMetadata.update(m => ({ ...m, [field]: value }));
   }
 
+  clearMetadata(): void {
+    this.localMetadata.set(emptyMetadataFilter());
+  }
+
+  clearPeople(): void {
+    this.localMetadata.update(m => ({ ...m, personIds: [], excludedPersonIds: [] }));
+  }
+
+  /** Add or remove a person in the current mode's list. A person is in one list
+   *  at most, so choosing them here takes them out of the other one. */
   togglePerson(id: string): void {
-    this.localMetadata.update(m => ({ ...m, personIds: m.personIds.includes(id)
-      ? m.personIds.filter(p => p !== id) : [...m.personIds, id] }));
+    const [field, other] = this.peopleMode() === 'include'
+      ? ['personIds', 'excludedPersonIds'] as const : ['excludedPersonIds', 'personIds'] as const;
+    this.localMetadata.update(m => ({ ...m,
+      [field]: m[field].includes(id) ? m[field].filter(p => p !== id) : [...m[field], id],
+      [other]: m[other].filter(p => p !== id) }));
+  }
+
+  personState(id: string): 'included' | 'excluded' | '' {
+    const m = this.localMetadata();
+    return m.personIds.includes(id) ? 'included' : m.excludedPersonIds.includes(id) ? 'excluded' : '';
   }
 
   /** Profile picture URLs that failed to load; those owners fall back to the icon. */
@@ -197,7 +229,11 @@ export class BrowseDialogComponent implements OnDestroy {
     this.localDateTo.set(this.store.captureDateTo());
     this.localTimezone.set(this.store.captureTimezone());
     this.dateError.set('');
-    this.localMetadata.set({ ...this.store.metadata(), personIds: [...this.store.metadata().personIds] });
+    const metadata = this.store.metadata();
+    this.localMetadata.set({ ...metadata, personIds: [...metadata.personIds],
+      excludedPersonIds: [...metadata.excludedPersonIds] });
+    // With only excluded people saved, a click on one of them should clear it.
+    this.peopleMode.set(metadata.excludedPersonIds.length && !metadata.personIds.length ? 'exclude' : 'include');
     this.albumSearch.set('');
     this.peopleSearch.set('');
     const sel = this.store.selectedKeys();
