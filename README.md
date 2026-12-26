@@ -5,6 +5,9 @@
 Find the large videos and photos in your [Immich](https://immich.app/) library,
 **recompress** them and replace the originals after you have reviewed the result.
 
+**Works with Immich 3 and Immich 4.** Both major versions are supported, see
+[Requirements](#requirements).
+
 <p align="center">
   <img src="screenshots/immich-recompress-demo.gif" alt="Immich Recompress workflow: select media, watch a video in the detail panel, encode it, and review the result" width="100%" />
 </p>
@@ -41,9 +44,11 @@ the Immich trash. A local backup is kept until the replacement succeeds.
 
 ## Requirements
 
-- An Immich **3.x** or **4.x** server and an **admin** API key. Several keys
-  (comma-separated) let you browse several users' libraries; the library
-  selector shows each owner's Immich profile picture.
+- An Immich server with major version **3** or **4**. The album, people, location
+  and tag filters need Immich 3.2 or later, everything else works from 3.0.
+- An **admin** API key for it. Several keys (comma-separated) let you browse
+  several users' libraries; the library selector shows each owner's Immich
+  profile picture.
 - [`HandBrakeCLI`](https://handbrake.fr/), [`ffmpeg` / `ffprobe`](https://ffmpeg.org/)
   and, for JPEG XL, [`cjxl` / `djxl`](https://github.com/libjxl/libjxl) on `PATH`.
   The Docker image includes all of them.
@@ -93,7 +98,7 @@ volumes:
 docker compose up -d
 ```
 
-Then open <http://localhost:5050>. Pin a version such as `:1.6.0` instead of
+Then open <http://localhost:5050>. Pin a version such as `:1.7.0` instead of
 `latest` for reproducible deploys.
 
 #### Building from source
