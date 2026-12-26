@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 from flask import Flask
 
-from backend.jobs import _encode_jxl_image, new_job, process_image_job
-from backend.media import image_preview_path
+from backend.jobs import _encode_jxl_image, new_job, process_image_job, update_job
+from backend.media import build_cjxl_cmd, image_preview_path
 from backend.routes import bp
 from backend.state import _jobs, _queue_order
 
@@ -48,7 +48,7 @@ class PhotoOutputTest(unittest.TestCase):
         Path(path).write_bytes(b"original jpeg" * 100)
         return True, ""
 
-    def encode(self, src, out, asset_id, threads, preview=True, distance=0):
+    def encode(self, src, out, asset_id, threads, preview=True, distance=0, effort=7):
         Path(out).write_bytes(b"encoded jxl" * 50)
         if preview:
             Path(image_preview_path(out)).write_bytes(b"png-preview")
@@ -93,15 +93,24 @@ class PhotoOutputTest(unittest.TestCase):
         job = self.process(photo_jxl_distance=1.5, photo_target_savings="not applicable")
         self.assertEqual(job["status"], "review")
         self.assertEqual(job["photo_jxl_distance"], 1.5)
-        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 1.5})
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 1.5, "effort": 7})
         self.assertEqual(job["_output_mime"], "image/jxl")
         self.assertEqual(job["_upload_name"], "holiday.jxl")
         self.assertTrue(self.preview.exists())
 
     def test_lossy_automatic_replacement_skips_preview_and_uses_jxl_mime(self):
         self.process(photo_jxl_distance=2, confirm=False)
-        self.assertEqual(self.encoder.call_args.kwargs, {"preview": False, "distance": 2})
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": False, "distance": 2, "effort": 7})
         self.assertEqual(self.replace.call_args.kwargs["mime"], "image/jxl")
+
+    def test_effort_reaches_encoder_job_and_log(self):
+        with patch("backend.jobs.update_job", wraps=update_job) as update:
+            job = self.process(photo_jxl_effort=9)
+        self.assertEqual(job["status"], "review")
+        self.assertEqual(job["photo_jxl_effort"], 9)
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 0, "effort": 9})
+        logs = [call.kwargs.get("log") for call in update.call_args_list]
+        self.assertIn("Compressing photo to JPEG XL (lossless JPEG reconstruction, effort 9)", logs)
 
     def test_keep_original_retains_jxl_and_preview_until_discarded(self):
         job = self.process(replace=False, confirm=False)
@@ -214,6 +223,33 @@ class PhotoOutputTest(unittest.TestCase):
         self.assertNotIn(self.asset_id, _queue_order)
         self.assertNotIn(self.asset_id, _jobs)
 
+    def test_invalid_effort_is_rejected_before_enqueue(self):
+        for value in (0, 10, -1, 7.5, 7.0, None, True, "7", [], {}, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                response = self.client.post("/api/enqueue", json={
+                    "ids": [self.asset_id], "photo_format": "jxl", "photo_jxl_effort": value,
+                })
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("effort", response.json["error"])
+        self.assertNotIn(self.asset_id, _queue_order)
+        self.assertNotIn(self.asset_id, _jobs)
+
+    def test_enqueue_preserves_effort_and_defaults_to_seven(self):
+        for setting in ({}, {"photo_jxl_effort": 1}, {"photo_jxl_effort": 7},
+                        {"photo_jxl_effort": 9}):
+            with (
+                self.subTest(setting=setting),
+                patch("backend.routes.schedule_job"),
+                patch("backend.routes.broadcast_queue_update"),
+            ):
+                _jobs.pop(self.asset_id, None)
+                response = self.client.post("/api/enqueue", json={
+                    "ids": [self.asset_id], "photo_format": "jxl", "media": "image", **setting,
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(_jobs[self.asset_id]["photo_jxl_effort"],
+                                 setting.get("photo_jxl_effort", 7))
+
     def test_enqueue_preserves_distance_and_defaults_to_lossless(self):
         for setting in ({}, {"photo_jxl_distance": 0}, {"photo_jxl_distance": 0.5},
                         {"photo_jxl_distance": 25}):
@@ -230,6 +266,45 @@ class PhotoOutputTest(unittest.TestCase):
                 self.assertEqual(response.json["added"], [self.asset_id])
                 self.assertEqual(_jobs[self.asset_id]["photo_jxl_distance"],
                                  setting.get("photo_jxl_distance", 0))
+
+
+class JpegXlCommandTest(unittest.TestCase):
+    def test_effort_defaults_to_seven_and_leaves_the_mode_to_the_distance(self):
+        self.assertEqual(
+            build_cjxl_cmd("in.jpg", "out.jxl"),
+            ["cjxl", "in.jpg", "out.jxl", "--lossless_jpeg=1", "--distance=0", "--effort=7"])
+        self.assertEqual(
+            build_cjxl_cmd("in.jpg", "out.jxl", 2, distance=1.5, effort=9),
+            ["cjxl", "in.jpg", "out.jxl", "--lossless_jpeg=0", "--distance=1.5", "--effort=9",
+             "--num_threads=2"])
+
+    def test_slow_encodes_have_no_time_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "original.jpg", Path(tmp) / "encoded.jxl"
+            src.write_bytes(b"\xff\xd8")
+
+            def run(cmd, asset_id, timeout):
+                Path(cmd[2]).write_bytes(b"output")
+                return 0, ""
+
+            with patch("backend.jobs._run_killable", side_effect=run) as runner:
+                ok, error = _encode_jxl_image(str(src), str(out), "slow-encode", effort=9)
+            self.assertTrue(ok, error)
+            limits = {call.args[0][0]: call.kwargs["timeout"] for call in runner.call_args_list}
+            self.assertEqual(limits, {"cjxl": None, "djxl": 300})
+            self.assertIn("--effort=9", runner.call_args_list[0].args[0])
+
+    def test_reports_a_killed_encoder_but_keeps_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "original.jpg"
+            src.write_bytes(b"\xff\xd8")
+            for output, expected in (
+                    ("JPEG XL encoder\nEncoding [VarDCT, effort: 9]", "cjxl was killed, possibly because memory ran out"),
+                    ("Encoding\nTimeout", "Timeout")):
+                with (self.subTest(expected=expected),
+                      patch("backend.jobs._run_killable", return_value=(-9, output))):
+                    self.assertEqual(_encode_jxl_image(str(src), str(Path(tmp) / "out.jxl"), "killed"),
+                                     (False, expected))
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("cjxl", "djxl", "ffmpeg")),
@@ -293,11 +368,14 @@ class JpegXlToolTest(unittest.TestCase):
             segments = b"".join(b"\xff\xe1" + struct.pack(">H", len(p) + 2) + p for p in (exif, xmp))
             original = src.read_bytes()
             src.write_bytes(original[:2] + segments + original[2:])
-            ok, error = _encode_jxl_image(str(src), str(out), "tool-round-trip", threads=1)
-            self.assertTrue(ok, error)
             restored = Path(tmp) / "restored.jpg"
-            subprocess.run(["djxl", str(out), str(restored)], check=True, capture_output=True)
-            self.assertEqual(src.read_bytes(), restored.read_bytes())
+            for effort in (1, 9, 7):
+                with self.subTest(effort=effort):
+                    ok, error = _encode_jxl_image(
+                        str(src), str(out), "tool-round-trip", threads=1, effort=effort)
+                    self.assertTrue(ok, error)
+                    subprocess.run(["djxl", str(out), str(restored)], check=True, capture_output=True)
+                    self.assertEqual(src.read_bytes(), restored.read_bytes())
             png = Path(image_preview_path(str(out))).read_bytes()
             self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(struct.unpack(">II", png[16:24]), (32, 64))

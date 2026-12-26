@@ -142,6 +142,7 @@ export class StoreService {
     photo_target_savings: 40,
     photo_format: 'jpeg',
     photo_jxl_distance: 0,
+    photo_jxl_effort: 7,
     compress_raw: false,
     preset: 'medium',
     resolution: 'original',
@@ -303,6 +304,10 @@ export class StoreService {
           || !Number.isFinite(saved.photo_jxl_distance)
           || saved.photo_jxl_distance < 0 || saved.photo_jxl_distance > 25) {
           saved.photo_jxl_distance = 0;
+        }
+        if (!Number.isInteger(saved.photo_jxl_effort)
+          || saved.photo_jxl_effort < 1 || saved.photo_jxl_effort > 9) {
+          saved.photo_jxl_effort = 7;
         }
         this.settings.update(s => ({ ...s, ...saved }));
       }

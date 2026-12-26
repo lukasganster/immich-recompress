@@ -120,6 +120,7 @@ export interface JobPublic {
   photo_target_savings: number;
   photo_format: PhotoFormat;
   photo_jxl_distance: number;
+  photo_jxl_effort: number;
   compress_raw: boolean;
   preset: string;
   resolution: string;
@@ -201,6 +202,7 @@ export interface Settings {
   photo_target_savings: number;
   photo_format: PhotoFormat;
   photo_jxl_distance: number;
+  photo_jxl_effort: number;
   compress_raw: boolean;
   preset: string;
   resolution: string;
