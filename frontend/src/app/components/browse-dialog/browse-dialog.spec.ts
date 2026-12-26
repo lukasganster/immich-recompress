@@ -8,6 +8,7 @@ import { BrowseOption, emptyMetadataFilter } from '../../models/api.models';
 
 const album: BrowseOption = { id: 'album-a', name: 'Holiday', owner_id: 'user-a', key_indices: [0] };
 const alex: BrowseOption = { id: 'person-a', name: 'Alex', owner_id: '', key_indices: [0] };
+const robin: BrowseOption = { id: 'person-b', name: 'Robin', owner_id: '', key_indices: [0] };
 
 describe('BrowseDialogComponent', () => {
   let store: StoreService;
@@ -68,6 +69,76 @@ describe('BrowseDialogComponent', () => {
     store.metadata.set(emptyMetadataFilter());
     store.loadFromStorage();
     expect(store.metadata().personIds).toEqual([alex.id]);
+  });
+
+  it('includes one person and excludes another through the chips', () => {
+    options.mockImplementation((kind: string) => of({ items: kind === 'albums' ? [album] : [alex, robin] }));
+    show();
+    const el = fixture.nativeElement as HTMLElement;
+    const people = () => el.querySelector('[aria-label^="People to"]') as HTMLElement;
+    const chip = (name: string) => Array.from(people().querySelectorAll('.person-chip'))
+      .find(c => c.textContent!.includes(name)) as HTMLElement;
+    const box = (name: string) => chip(name).querySelector('input') as HTMLInputElement;
+    const click = (target: HTMLElement) => { target.click(); fixture.detectChanges(); };
+    const mode = (label: string) => Array.from(el.querySelectorAll('[aria-label="Include or exclude people"] button'))
+      .find(b => b.textContent === label) as HTMLButtonElement;
+
+    expect(people().getAttribute('aria-label')).toBe('People to include');
+    click(box('Alex'));
+    click(mode('Exclude'));
+    expect(mode('Exclude').getAttribute('aria-pressed')).toBe('true');
+    expect(people().getAttribute('aria-label')).toBe('People to exclude');
+    click(box('Robin'));
+    expect([box('Alex').checked, box('Robin').checked]).toEqual([false, true]);
+    // The other list stays visible, for sighted users and in the label.
+    expect(chip('Alex').classList).toContain('included');
+    expect(chip('Alex').textContent).toContain('included');
+    expect(chip('Robin').classList).toContain('excluded');
+    expect(chip('Robin').textContent).toContain('excluded');
+    expect(component.peopleSummary()).toBe('1 selected, 1 excluded');
+    component.onApply();
+    expect(store.metadata()).toEqual({ ...emptyMetadataFilter(), personIds: [alex.id], excludedPersonIds: [robin.id] });
+    store.metadata.set(emptyMetadataFilter());
+    store.loadFromStorage();
+    expect(store.metadata().excludedPersonIds).toEqual([robin.id]);
+  });
+
+  it('never keeps a person in both lists', () => {
+    show();
+    component.togglePerson(alex.id);
+    component.peopleMode.set('exclude');
+    component.togglePerson(alex.id);
+    expect(component.localMetadata()).toEqual({ ...emptyMetadataFilter(), excludedPersonIds: [alex.id] });
+    component.peopleMode.set('include');
+    component.togglePerson(alex.id);
+    expect(component.localMetadata()).toEqual({ ...emptyMetadataFilter(), personIds: [alex.id] });
+    component.togglePerson(alex.id);
+    expect(component.localMetadata()).toEqual(emptyMetadataFilter());
+  });
+
+  it('opens in the mode of the saved people', () => {
+    for (const [personIds, excludedPersonIds, mode] of [
+      [[], [], 'include'], [[alex.id], [], 'include'], [[alex.id], [robin.id], 'include'], [[], [alex.id], 'exclude'],
+    ] as const) {
+      store.metadata.set({ ...emptyMetadataFilter(), personIds: [...personIds], excludedPersonIds: [...excludedPersonIds] });
+      show();
+      expect(component.peopleMode()).toBe(mode);
+    }
+    (fixture.nativeElement.querySelector('.person-chip input') as HTMLInputElement).click();
+    expect(component.localMetadata()).toEqual(emptyMetadataFilter());
+  });
+
+  it('blocks a stale excluded person until people are cleared', () => {
+    store.metadata.set({ ...emptyMetadataFilter(), excludedPersonIds: ['missing'] });
+    show();
+    expect(component.hasMetadata()).toBe(true);
+    expect(component.unavailable()).toBe(true);
+    component.onApply();
+    expect(component.open()).toBe(true);
+    component.clearPeople();
+    component.onApply();
+    expect(component.open()).toBe(false);
+    expect(store.metadata()).toEqual(emptyMetadataFilter());
   });
 
   it('Cancel discards edits and search never silently drops a selected album', async () => {

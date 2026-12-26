@@ -323,7 +323,8 @@ def api_assets():
         codec_filter, user_filter, search_filter,
         (capture_dates or {}).get("start"), (capture_dates or {}).get("end"),
         (capture_dates or {}).get("timezone"),
-        metadata["album_id"], tuple(metadata["person_ids"]), metadata["city"], metadata["state"], metadata["country"],
+        metadata["album_id"], tuple(metadata["person_ids"]), tuple(metadata["exclude_person_ids"]),
+        metadata["city"], metadata["state"], metadata["country"],
     )
     summaries = _cached_asset_summaries(cache_key)
     if summaries is not None:

@@ -12,8 +12,8 @@ Find the large videos and photos in your [Immich](https://immich.app/) library,
 ## Features
 
 - Browse videos, photos or Live Photos, filtered by size, capture date, album,
-  people and location. Videos can be sorted by average bitrate, derived from
-  file size and duration.
+  people and location. People can be included or excluded. Videos can be sorted
+  by average bitrate, derived from file size and duration.
 - Re-encode videos with HandBrake (x264 / x265 / AV1, optional resolution cap),
   on the GPU when available. See [Hardware acceleration](#hardware-acceleration).
   The quality labels and savings estimate follow each encoder's own scale.

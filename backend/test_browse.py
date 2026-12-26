@@ -34,7 +34,7 @@ def asset(aid=ASSET_A, owner="user-b", size=500):
 
 
 def filters(**values):
-    return {"album_id": "", "person_ids": [], "city": "", "state": "", "country": "", **values}
+    return {"album_id": "", "person_ids": [], "exclude_person_ids": [], "city": "", "state": "", "country": "", **values}
 
 
 class SearchPaginationTest(unittest.TestCase):
@@ -130,9 +130,22 @@ class MetadataBrowseTest(unittest.TestCase):
                                   "albumIds": {"any": [ALBUM]}, "personIds": {"any": [PERSON_A, PERSON_B]},
                                   "city": {"eq": "Vienna"}, "state": {"eq": "Vienna"},
                                   "country": {"eq": "Austria"}, "takenAt": {"gte": "start", "lt": "end"}})
-        for query in ({"album_id": "bad"}, {"person_id": ""}, {"person_id": "bad"}):
+        for query in ({"album_id": "bad"}, {"person_id": ""}, {"person_id": "bad"},
+                      {"exclude_person_id": ""}, {"exclude_person_id": "bad"},
+                      {"person_id": PERSON_A, "exclude_person_id": PERSON_A}):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 browse.metadata_filters(MultiDict(query))
+
+    def test_builder_includes_and_excludes_people_together(self):
+        for query, expected in (
+            ([("exclude_person_id", PERSON_B), ("exclude_person_id", PERSON_A), ("exclude_person_id", PERSON_B)],
+             {"none": [PERSON_A, PERSON_B]}),
+            ([("person_id", PERSON_A), ("exclude_person_id", PERSON_B)], {"any": [PERSON_A], "none": [PERSON_B]}),
+        ):
+            for media in ("video", "image", "motionphoto"):
+                with self.subTest(query=query, media=media):
+                    result = browse.build_filter(media, browse.metadata_filters(MultiDict(query)))
+                    self.assertEqual(result["personIds"], expected)
 
     def test_discovery_merges_shared_albums_and_caches_by_keys_and_credentials(self):
         with patch.object(browse, "_get", return_value=[{"id": ALBUM, "albumName": "Trip", "ownerId": "user-b"}]) as get:
@@ -182,7 +195,8 @@ class MetadataBrowseTest(unittest.TestCase):
         self.assertEqual(search.call_args.args[1]["personIds"], {"any": [PERSON_A]})
 
     def test_stale_album_and_person_ids_fail_without_scanning(self):
-        for metadata in (filters(album_id=ALBUM), filters(person_ids=[PERSON_A])):
+        for metadata in (filters(album_id=ALBUM), filters(person_ids=[PERSON_A]),
+                         filters(exclude_person_ids=[PERSON_A])):
             with self.subTest(metadata=metadata), patch.object(browse, "discover", return_value=[]), patch.object(
                 browse, "search_metadata_filtered"
             ) as search, self.assertRaises(ValueError):
@@ -238,6 +252,168 @@ class MetadataBrowseTest(unittest.TestCase):
                 immich_api.env_for_asset_verified({**ENV, "api_keys": ["reader"]}, ASSET_A)
 
 
+class ExcludePeopleTest(unittest.TestCase):
+    """Exclusions against a small library pair that answers like Immich: a key
+    sees its own assets, or everything in an album it can open, and person ids
+    match the faces on an asset no matter whose key asks."""
+
+    ALICE_ALEX, ALICE_ROBIN = PERSON_A, "20000000-0000-4000-8000-000000000003"
+    BEN_ALEX = PERSON_B
+    # name: (owner, in Alice's shared album, people)
+    ASSETS = {
+        "alice-alex": ("user-a", True, {ALICE_ALEX}),
+        "alice-both": ("user-a", True, {ALICE_ALEX, ALICE_ROBIN}),
+        "alice-robin": ("user-a", True, {ALICE_ROBIN}),
+        "alice-plain": ("user-a", False, set()),
+        "ben-alex": ("user-b", False, {BEN_ALEX}),
+        "ben-plain": ("user-b", False, set()),
+    }
+
+    def setUp(self):
+        self.searches = []
+        self.album_keys = [0, 1]
+        for target, name, kwargs in (
+            (browse, "fetch_key_owners", {"return_value": OWNERS}),
+            (browse, "discover", {"side_effect": self.discover}),
+            (browse, "search_metadata_filtered", {"side_effect": self.search}),
+            (browse, "fetch_asset", {"side_effect": lambda env, aid: asset(aid, size=700)}),
+            (immich_api, "owner_name_for", {"return_value": "Owner"}),
+        ):
+            mock = patch.object(target, name, **kwargs)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def discover(self, env, key_indices, kind):
+        known = ({ALBUM: self.album_keys} if kind == "albums" else
+                 {self.ALICE_ALEX: [0], self.ALICE_ROBIN: [0], self.BEN_ALEX: [1]})
+        return [{"id": item, "key_indices": [idx for idx in keys if idx in key_indices]}
+                for item, keys in known.items() if set(keys) & set(key_indices)]
+
+    def search(self, env, asset_filter):
+        self.searches.append((env["api_key"], asset_filter))
+        user = "user-a" if env["api_key"] == "reader" else "user-b"
+        people = asset_filter.get("personIds", {})
+        return [{**asset(name, owner), "livePhotoVideoId": "clip-" + name}
+                for name, (owner, in_album, faces) in self.ASSETS.items()
+                if (in_album if "albumIds" in asset_filter else owner == user)
+                and ("any" not in people or faces & set(people["any"]))
+                and not faces & set(people.get("none", []))]
+
+    def names(self, keys=(0, 1), media="video", **metadata):
+        summaries, assignments = browse.collect_filtered(
+            ENV, list(keys), media, filters(**metadata), None, 0, "", "", "")
+        self.assertEqual({item["id"] for item in summaries}, set(assignments))
+        return sorted(assignments)
+
+    def test_a_library_that_does_not_know_the_person_is_still_scanned(self):
+        for media in ("video", "image", "motionphoto"):
+            with self.subTest(media=media):
+                self.assertEqual(self.names(media=media, exclude_person_ids=[self.ALICE_ALEX]),
+                                 ["alice-plain", "alice-robin", "ben-alex", "ben-plain"])
+        self.assertEqual(self.names(exclude_person_ids=[self.ALICE_ALEX, self.BEN_ALEX]),
+                         ["alice-plain", "alice-robin", "ben-plain"])
+        self.assertEqual(self.names(keys=[1], exclude_person_ids=[self.BEN_ALEX]), ["ben-plain"])
+
+    def test_shared_album_does_not_bring_an_excluded_person_back(self):
+        self.assertEqual(self.names(album_id=ALBUM, exclude_person_ids=[self.ALICE_ALEX]), ["alice-robin"])
+        # Both keys can open the album, so both have to leave the person out.
+        self.assertEqual([(key, search["personIds"]) for key, search in self.searches],
+                         [("reader", {"none": [self.ALICE_ALEX]}), ("owner", {"none": [self.ALICE_ALEX]})])
+
+    def test_exclusion_holds_when_only_the_other_key_opens_the_album(self):
+        self.album_keys = [1]
+        self.assertEqual(self.names(album_id=ALBUM, exclude_person_ids=[self.ALICE_ALEX]), ["alice-robin"])
+        self.assertEqual([key for key, _ in self.searches], ["owner"])
+
+    def test_include_and_exclude_different_people(self):
+        self.assertEqual(self.names(person_ids=[self.ALICE_ROBIN], exclude_person_ids=[self.ALICE_ALEX]),
+                         ["alice-robin"])
+        # Include still skips the key that knows none of the chosen people.
+        self.assertEqual([key for key, _ in self.searches], ["reader"])
+        self.assertEqual(self.names(person_ids=[self.ALICE_ALEX, self.BEN_ALEX],
+                                    exclude_person_ids=[self.ALICE_ROBIN]), ["alice-alex", "ben-alex"])
+
+    def test_person_of_an_unselected_library_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "excluded person is unavailable"):
+            self.names(keys=[1], exclude_person_ids=[self.ALICE_ALEX])
+        self.assertEqual(self.searches, [])
+
+
+class ExcludedLivePhotoClipTest(unittest.TestCase):
+    """The video list holds the hidden clips of Live Photos, but the people are
+    on the stills, which can differ from their clip in date, album and trash."""
+
+    ALEX, ROBIN = PERSON_A, "20000000-0000-4000-8000-000000000003"
+    BEN_ALEX = PERSON_B
+    # still: (owner, people, in the trash)
+    STILLS = {
+        "alice-alex": ("user-a", {ALEX}, False),
+        "alice-robin": ("user-a", {ROBIN}, False),
+        "alice-trashed": ("user-a", {ALEX}, True),
+        "alice-nobody": ("user-a", set(), False),
+        "ben-alex": ("user-b", {BEN_ALEX}, False),
+        "ben-nobody": ("user-b", set(), False),
+    }
+    PEOPLE = [{"id": ALEX, "key_indices": [0]}, {"id": ROBIN, "key_indices": [0]}, {"id": BEN_ALEX, "key_indices": [1]}]
+
+    def setUp(self):
+        self.lookups = []
+        for target, name, kwargs in (
+            (browse, "fetch_key_owners", {"return_value": OWNERS}),
+            (browse, "discover", {"side_effect": lambda env, keys, kind: self.PEOPLE if kind == "people"
+                                  else [{"id": ALBUM, "key_indices": [0, 1]}]}),
+            (browse, "search_metadata_filtered", {"side_effect": self.search}),
+            (immich_api, "owner_name_for", {"return_value": "Owner"}),
+        ):
+            mock = patch.object(target, name, **kwargs)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def search(self, env, asset_filter):
+        user = "user-a" if env["api_key"] == "reader" else "user-b"
+        if asset_filter["type"] == {"eq": "VIDEO"}:
+            return [asset("video-" + user, user)] + [
+                {**asset("clip-" + name, owner), "visibility": "hidden"}
+                for name, (owner, _, _) in self.STILLS.items() if owner == user]
+        self.lookups.append(env["api_key"])
+        if "takenAt" in asset_filter or "albumIds" in asset_filter:
+            return []
+        in_trash = asset_filter.get("trashedAt", {"eq": None}) == {"ne": None}
+        return [{**asset(name, owner), "type": "IMAGE", "livePhotoVideoId": "clip-" + name}
+                for name, (owner, people, trashed) in self.STILLS.items()
+                if owner == user and trashed == in_trash and people & set(asset_filter["personIds"]["any"])]
+
+    def clips(self, *excluded, dates=None, min_bytes=0, user="", search="", codec="", **metadata):
+        summaries, assignments = browse.collect_filtered(
+            ENV, [0, 1], "video", filters(exclude_person_ids=list(excluded), **metadata),
+            dates, min_bytes, user, search, codec)
+        self.assertEqual({item["id"] for item in summaries}, set(assignments))
+        return sorted(aid[5:] for aid in assignments if aid.startswith("clip-"))
+
+    def test_clips_of_every_excluded_person_go_in_every_library(self):
+        self.assertEqual(self.clips(self.ALEX, self.ROBIN, self.BEN_ALEX), ["alice-nobody", "ben-nobody"])
+        self.assertEqual(self.clips(self.ROBIN), ["alice-alex", "alice-nobody", "alice-trashed", "ben-alex", "ben-nobody"])
+
+    def test_a_still_in_the_trash_still_counts(self):
+        self.assertNotIn("alice-trashed", self.clips(self.ALEX))
+
+    def test_date_and_album_of_the_list_do_not_narrow_the_lookup(self):
+        expected = ["alice-nobody", "alice-robin", "ben-alex", "ben-nobody"]
+        self.assertEqual(self.clips(self.ALEX, dates={"start": "2026-01-01T00:00:00Z", "end": None}), expected)
+        self.assertEqual(self.clips(self.ALEX, album_id=ALBUM), expected)
+
+    def test_lookup_only_runs_for_clips_left_in_the_list(self):
+        for kwargs in ({"min_bytes": 600}, {"search": "other"}, {"codec": "hevc"}, {"user": "nobody"}):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.clips(self.ALEX, **kwargs), [])
+                self.assertEqual(self.lookups, [])
+        self.clips(self.ALEX, user="user-b")
+        self.assertEqual(set(self.lookups), {"owner"})
+        self.lookups.clear()
+        self.assertEqual(len(self.clips(city="Vienna")), len(self.STILLS))
+        self.assertEqual(self.lookups, [])
+
+
 class BrowseRoutesTest(unittest.TestCase):
     def setUp(self):
         app = Flask(__name__)
@@ -250,13 +426,16 @@ class BrowseRoutesTest(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def test_invalid_filters_or_explicit_keys_are_rejected(self):
-        for query in ("album_id=no", "person_id=no", "keys=99", "keys=", "keys=bad", "keys=0,bad"):
+        same_person = f"person_id={PERSON_A}&exclude_person_id={PERSON_A}"
+        for query in ("album_id=no", "person_id=no", "exclude_person_id=no", same_person, "keys=99", "keys=", "keys=bad", "keys=0,bad"):
             with self.subTest(query=query):
                 self.assertEqual(self.client.get("/api/assets?" + query).status_code, 400)
 
     def test_new_filters_require_verified_structured_search(self):
         with patch.object(routes, "supports_structured_search", return_value=False), patch.object(routes, "collect_filtered") as collect:
-            self.assertEqual(self.client.get("/api/assets?city=Vienna").status_code, 400)
+            for query in ("city=Vienna", f"exclude_person_id={PERSON_A}"):
+                with self.subTest(query=query):
+                    self.assertEqual(self.client.get("/api/assets?" + query).status_code, 400)
         collect.assert_not_called()
 
     def test_complete_filtered_totals_are_cached_with_all_filters(self):
@@ -268,6 +447,17 @@ class BrowseRoutesTest(unittest.TestCase):
             self.client.get("/api/assets?city=Vienna&country=Austria&min_mb=0")
             self.assertEqual(collect.call_count, 2)
         self.assertEqual((first["total"], first["total_size"], first["total_potential"]), (1, 500, 100))
+
+    def test_excluded_people_are_part_of_the_cache_key(self):
+        with patch.object(routes, "collect_filtered", return_value=([], {})) as collect:
+            for query in (f"person_id={PERSON_A}", f"exclude_person_id={PERSON_A}", f"exclude_person_id={PERSON_B}",
+                          f"exclude_person_id={PERSON_A}&exclude_person_id={PERSON_B}"):
+                self.client.get("/api/assets?" + query)
+            self.assertEqual(collect.call_count, 4)
+            # The order of the ids does not matter.
+            self.client.get(f"/api/assets?exclude_person_id={PERSON_B}&exclude_person_id={PERSON_A}")
+            self.assertEqual(collect.call_count, 4)
+        self.assertEqual(collect.call_args.args[3], filters(exclude_person_ids=[PERSON_A, PERSON_B]))
 
     def test_failed_scan_is_not_cached_or_published_as_success(self):
         for error, status in ((StructuredSearchError("scan failed"), 502), (ValueError("stale filter"), 400)):

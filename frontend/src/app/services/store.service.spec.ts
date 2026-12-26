@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { MAX_PER_PAGE, StoreService } from './store.service';
-import { JobPublic, VideoSummary } from '../models/api.models';
+import { JobPublic, VideoSummary, emptyMetadataFilter } from '../models/api.models';
 
 /** Build a full VideoSummary from a partial, so tests stay readable. */
 function vs(partial: Partial<VideoSummary> & { id: string }): VideoSummary {
@@ -41,6 +41,20 @@ describe('StoreService', () => {
     store.media.set('image');
     store.photoMinMb.set(8);
     expect(store.effectiveMinMb()).toBe(8);
+  });
+
+  it('names included and excluded people in the active filter', () => {
+    store.metadata.set({ ...emptyMetadataFilter(), excludedPersonIds: ['a'] });
+    expect(store.metadataDescription()).toBe('1 person excluded');
+    store.metadata.set({ ...emptyMetadataFilter(), albumId: 'x', personIds: ['a'], excludedPersonIds: ['b', 'c'], city: 'Graz' });
+    expect(store.metadataDescription()).toBe('Album selected · 1 person selected · 2 people excluded · Graz');
+  });
+
+  it('restores a filter saved before people could be excluded', () => {
+    const { excludedPersonIds, ...old } = { ...emptyMetadataFilter(), personIds: ['a'] };
+    localStorage.setItem('immich_browse', JSON.stringify({ metadata: old }));
+    store.loadFromStorage();
+    expect(store.metadata()).toEqual({ ...old, excludedPersonIds });
   });
 
   it('limits the large page-size option to the API ceiling', () => {

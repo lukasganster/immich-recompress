@@ -100,7 +100,7 @@
           <div class="flex items-baseline justify-between gap-3">
             <span class="section-label">Album and metadata</span>
             @if (hasMetadata()) {
-              <button type="button" class="link" (click)="localMetadata.set({ albumId: '', personIds: [], city: '', state: '', country: '' })">Clear metadata</button>
+              <button type="button" class="link" (click)="clearMetadata()">Clear metadata</button>
             }
           </div>
           @if (!supportsMetadata()) {
@@ -146,27 +146,38 @@
               <summary>
                 <app-icon [path]="mdiAccountMultipleOutline" [size]="18" class="text-muted" />
                 <span>People</span>
-                @if (localMetadata().personIds.length) {
-                  <span class="disclosure-value">{{ localMetadata().personIds.length }} selected</span>
-                }
+                @if (peopleSummary()) { <span class="disclosure-value">{{ peopleSummary() }}</span> }
               </summary>
               <div class="disclosure-body flex flex-col gap-2">
               <input type="search" class="w-full" placeholder="Search people" aria-label="Search people"
                 [ngModel]="peopleSearch()" (ngModelChange)="peopleSearch.set($event)" />
-              <p class="hint">Matches assets with any selected person.</p>
-              <div class="flex max-h-48 flex-wrap gap-2 overflow-y-auto empty:hidden" role="group" aria-label="People">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <div class="seg" role="group" aria-label="Include or exclude people">
+                  <button type="button" [class.active]="peopleMode() === 'include'" [attr.aria-pressed]="peopleMode() === 'include'" (click)="peopleMode.set('include')">Include</button>
+                  <button type="button" [class.active]="peopleMode() === 'exclude'" [attr.aria-pressed]="peopleMode() === 'exclude'" (click)="peopleMode.set('exclude')">Exclude</button>
+                </div>
+                <p class="hint">
+                  @if (peopleMode() === 'include') { Matches assets with any selected person. }
+                  @else { Leaves out assets with any excluded person. }
+                </p>
+              </div>
+              <div class="-m-1 flex max-h-48 flex-wrap gap-2 overflow-y-auto p-1 empty:hidden" role="group"
+                [attr.aria-label]="peopleMode() === 'include' ? 'People to include' : 'People to exclude'">
                 @for (person of filteredPeople(); track person.id) {
-                  <label class="person-chip" [title]="optionLibraries(person)">
-                    <input type="checkbox" class="sr-only" [checked]="localMetadata().personIds.includes(person.id)"
+                  @let state = personState(person.id);
+                  <label class="person-chip" [class.included]="state === 'included'" [class.excluded]="state === 'excluded'"
+                    [title]="optionLibraries(person)">
+                    <input type="checkbox" class="sr-only" [checked]="state === (peopleMode() === 'include' ? 'included' : 'excluded')"
                       (change)="togglePerson(person.id)" />
                     <span class="avatar" aria-hidden="true">
-                      @if (localMetadata().personIds.includes(person.id)) {
-                        <app-icon [path]="mdiCheck" [size]="16" />
+                      @if (state) {
+                        <app-icon [path]="state === 'included' ? mdiCheck : mdiMinus" [size]="16" />
                       } @else {
                         {{ initial(person.name) }}
                       }
                     </span>
-                    <span class="min-w-0 truncate">{{ person.name }} <small class="text-muted">({{ optionLibraries(person) }})</small></span>
+                    <span class="min-w-0 truncate"><span class="person-name">{{ person.name }}</span>&ngsp;<small class="text-muted">({{ optionLibraries(person) }})</small></span>
+                    @if (state) { <span class="sr-only">{{ state }}</span> }
                   </label>
                 }
               </div>
@@ -176,9 +187,9 @@
               @if (matchingPeople().length > filteredPeople().length) {
                 <p class="hint">Showing the first 50 of {{ matchingPeople().length }} people. Search by name to narrow the list.</p>
               }
-              @if (localMetadata().personIds.length) {
-                <p class="hint">{{ localMetadata().personIds.length }} selected, including choices outside this search.
-                  <button type="button" class="link" (click)="setMetadata('personIds', [])">Clear people</button>
+              @if (peopleSummary()) {
+                <p class="hint">{{ peopleSummary() }}, including choices outside this search.
+                  <button type="button" class="link" (click)="clearPeople()">Clear people</button>
                 </p>
               }
               </div>

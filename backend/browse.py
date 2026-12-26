@@ -18,12 +18,16 @@ def metadata_filters(args):
     filters = {field: (args.get(field) or "").strip()
                for field in ("album_id", "city", "state", "country")}
     people = sorted(set(args.getlist("person_id")))
-    for value in [filters["album_id"], *people]:
+    excluded = sorted(set(args.getlist("exclude_person_id")))
+    for value in [filters["album_id"], *people, *excluded]:
         if value and not UUID_RE.fullmatch(value):
             raise ValueError("Album and person filters must use valid Immich UUIDs.")
-    if any(not value for value in people):
+    if any(not value for value in people + excluded):
         raise ValueError("A person filter cannot be empty.")
+    if set(people) & set(excluded):
+        raise ValueError("The same person cannot be both included and excluded.")
     filters["person_ids"] = people
+    filters["exclude_person_ids"] = excluded
     return filters
 
 
@@ -34,8 +38,9 @@ def build_filter(media, metadata, capture_dates=None):
         result["isMotion"] = {"eq": True}
     if metadata["album_id"]:
         result["albumIds"] = {"any": [metadata["album_id"]]}
-    if metadata["person_ids"]:
-        result["personIds"] = {"any": metadata["person_ids"]}
+    for field, operator in (("person_ids", "any"), ("exclude_person_ids", "none")):
+        if metadata[field]:
+            result.setdefault("personIds", {})[operator] = metadata[field]
     for field in ("city", "state", "country"):
         if metadata[field]:
             result[field] = {"eq": metadata[field]}
@@ -111,6 +116,23 @@ def discover(env, key_indices, kind, search=""):
     return result
 
 
+def _clips_showing(env, key_indices, person_ids):
+    """Return the ids of Live Photo clips whose still shows any of these people.
+
+    The video list holds the hidden clips too, but only the still has faces. A
+    clip stays listed while its still is in the trash, so look there as well.
+    The list's own date and album filters describe the clip, not its still, and
+    must not narrow this search. Immich never returns locked stills here."""
+    clips = set()
+    for idx in key_indices:
+        for trashed in ({"eq": None}, {"ne": None}):
+            stills = {"type": {"eq": "IMAGE"}, "isMotion": {"eq": True},
+                      "personIds": {"any": person_ids}, "trashedAt": trashed}
+            clips.update(still.get("livePhotoVideoId")
+                         for still in search_metadata_filtered(env_for_key(env, idx), stills))
+    return clips
+
+
 def collect_filtered(env, key_indices, media, metadata, capture_dates,
                      min_bytes, user_filter, search_filter, codec_filter):
     """Return complete summaries and owner-key assignments, ready to publish."""
@@ -128,12 +150,17 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
             raise ValueError("The selected album is unavailable. Clear it or choose another album.")
         scan_keys = album["key_indices"]
     people = {}
-    if metadata["person_ids"]:
+    if metadata["person_ids"] or metadata["exclude_person_ids"]:
         people = {item["id"]: item["key_indices"] for item in discover(env, key_indices, "people")}
         if any(pid not in people for pid in metadata["person_ids"]):
             raise ValueError("A selected person is unavailable. Clear it or choose another person.")
+        if any(pid not in people for pid in metadata["exclude_person_ids"]):
+            raise ValueError("An excluded person is unavailable. Clear it or choose another person.")
     collected = {}
     for idx in scan_keys:
+        # Exclusions stay on every key, also on one that does not know the person:
+        # a shared album or a partner can return another library's asset, and Immich
+        # matches the ids against the asset's faces no matter whose person it is.
         scoped = dict(metadata)
         if metadata["person_ids"]:
             scoped["person_ids"] = [pid for pid in metadata["person_ids"] if idx in people[pid]]
@@ -146,6 +173,7 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
             if owner_id in owner_keys:
                 collected[asset["id"]] = (asset, owner_keys[owner_id])
     summaries, assignments = [], {}
+    clip_keys = set()
     for aid, (asset, idx) in collected.items():
         if user_filter and asset["ownerId"] != user_filter:
             continue
@@ -173,4 +201,10 @@ def collect_filtered(env, key_indices, media, metadata, capture_dates,
                 continue
         summaries.append(summary)
         assignments[aid] = idx
+        if asset.get("visibility") == "hidden":
+            clip_keys.add(idx)
+    if metadata["exclude_person_ids"] and clip_keys:
+        clips = _clips_showing(env, sorted(clip_keys), metadata["exclude_person_ids"])
+        summaries = [summary for summary in summaries if summary["id"] not in clips]
+        assignments = {aid: idx for aid, idx in assignments.items() if aid not in clips}
     return summaries, assignments

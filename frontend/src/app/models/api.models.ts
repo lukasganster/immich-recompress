@@ -17,6 +17,8 @@ export interface CaptureDateFilter {
 export interface MetadataFilter {
   albumId: string;
   personIds: string[];
+  /** Assets with any of these people are left out. Never overlaps `personIds`. */
+  excludedPersonIds: string[];
   city: string;
   state: string;
   country: string;
@@ -30,7 +32,7 @@ export interface BrowseOption {
 }
 
 export function emptyMetadataFilter(): MetadataFilter {
-  return { albumId: '', personIds: [], city: '', state: '', country: '' };
+  return { albumId: '', personIds: [], excludedPersonIds: [], city: '', state: '', country: '' };
 }
 
 export interface VideoSummary {
