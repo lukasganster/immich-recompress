@@ -56,6 +56,12 @@ class ReplacementTest(unittest.TestCase):
         self.put = self.stack.enter_context(
             patch(
                 "backend.immich_api.requests.put",
+                side_effect=self.copy,
+            )
+        )
+        self.patch = self.stack.enter_context(
+            patch(
+                "backend.immich_api.requests.patch",
                 side_effect=self.update,
             )
         )
@@ -81,10 +87,13 @@ class ReplacementTest(unittest.TestCase):
             json=lambda: {"id": "replacement", "status": self.upload_status},
         )
 
+    def copy(self, url, **kwargs):
+        self.assertTrue(url.endswith("/api/assets/copy"))
+        self.events.append("copy")
+        return Mock(status_code=204)
+
     def update(self, url, **kwargs):
-        if url.endswith("/copy"):
-            self.events.append("copy")
-            return Mock(status_code=204)
+        self.assertTrue(url.endswith("/api/assets/replacement"))
         self.events.append("restore")
         if self.update_status == 200:
             self.target.update(kwargs["json"])
@@ -114,8 +123,12 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(self.target["longitude"], 16.3738)
         self.assertEqual(self.events, ["upload", "copy", "restore", "trash"])
         self.assertEqual(
-            self.post.call_args.kwargs["data"]["fileCreatedAt"],
-            self.source["fileCreatedAt"],
+            self.post.call_args.kwargs["data"],
+            {
+                "fileCreatedAt": self.source["fileCreatedAt"],
+                "fileModifiedAt": self.source["fileModifiedAt"],
+                "filename": "encoded.mp4",
+            },
         )
 
     def test_replacement_removes_local_backup(self):
@@ -182,6 +195,7 @@ class ReplacementTest(unittest.TestCase):
         self.upload_status = "duplicate"
         self.assertFalse(self.replace())
         self.put.assert_not_called()
+        self.patch.assert_not_called()
         self.delete.assert_not_called()
 
     def test_original_timezone_offset_and_empty_location(self):

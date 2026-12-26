@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from flask import Flask
 
-from backend import db, jobs, routes, scheduler, immich_api, media
+from backend import db, jobs, routes, scheduler, media
 from backend.state import (
     _jobs,
     _queue_order,
@@ -110,24 +110,6 @@ class ConcurrencyTest(unittest.TestCase):
         with patch.object(routes, "broadcast_queue_update") as broadcast:
             self.client.put("/api/settings", json={"concurrent_jobs": 2})
         broadcast.assert_called_once()
-
-    def test_uploads_in_the_same_millisecond_have_distinct_device_ids(self):
-        output = self.directory / "output.mp4"
-        output.write_bytes(b"encoded")
-        response = MagicMock(status_code=201)
-        response.json.return_value = {"id": "uploaded", "status": "created"}
-        with (
-            patch.object(immich_api.time, "time", return_value=1800000000.123),
-            patch.object(immich_api.requests, "post", return_value=response) as post,
-        ):
-            for _ in range(2):
-                immich_api.upload_new_asset(
-                    ENV, str(output), "video.mp4", None, None, "video/mp4"
-                )
-        identities = [
-            call.kwargs["data"]["deviceAssetId"] for call in post.call_args_list
-        ]
-        self.assertEqual(len(set(identities)), 2)
 
     def test_concurrent_csv_writes_keep_one_header_and_all_rows(self):
         import csv

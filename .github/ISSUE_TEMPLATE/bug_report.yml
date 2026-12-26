@@ -44,7 +44,7 @@ body:
     attributes:
       label: Immich server version
       description: Shown under `immich_version` at `/api/status` in Immich Recompress.
-      placeholder: "3.2.2"
+      placeholder: "4.0.1"
   - type: dropdown
     id: deployment
     attributes:

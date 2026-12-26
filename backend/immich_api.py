@@ -7,7 +7,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from uuid import uuid4
 
 import requests
 from flask import jsonify
@@ -80,27 +79,23 @@ def fetch_users(env, force=False):
         if not key or not env["url"]:
             continue
         key_env = {**env, "api_key": key}
-        for path in ("/api/users", "/api/users?isAll=true", "/api/user"):
-            try:
-                resp = requests.get(env["url"] + path, headers=immich_headers(key_env),
-                                    timeout=HTTP_TIMEOUT)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, dict) and "users" in data:
-                        data = data["users"]
-                    if isinstance(data, list):
-                        for u in data:
-                            uid = u.get("id")
-                            if uid and uid not in seen_ids:
-                                seen_ids.add(uid)
-                                users.append({
-                                    "id": uid,
-                                    "name": u.get("name") or u.get("email") or "",
-                                    "email": u.get("email") or "",
-                                })
-                        break
-            except requests.RequestException:
-                continue
+        try:
+            resp = requests.get(env["url"] + "/api/users", headers=immich_headers(key_env),
+                                timeout=HTTP_TIMEOUT)
+            data = resp.json() if resp.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            continue
+        if not isinstance(data, list):
+            continue
+        for u in data:
+            uid = u.get("id")
+            if uid and uid not in seen_ids:
+                seen_ids.add(uid)
+                users.append({
+                    "id": uid,
+                    "name": u.get("name") or u.get("email") or "",
+                    "email": u.get("email") or "",
+                })
 
     by_id = {u["id"]: u for u in users if u.get("id")}
     with _user_lock:
@@ -127,17 +122,15 @@ def fetch_key_owners(env, force=False):
         info = {}
         if key and env["url"]:
             key_env = {**env, "api_key": key}
-            for path in ("/api/users/me", "/api/user/me"):
-                try:
-                    resp = requests.get(env["url"] + path, headers=immich_headers(key_env),
-                                        timeout=HTTP_TIMEOUT)
-                    if resp.status_code == 200:
-                        candidate = resp.json()
-                        if isinstance(candidate, dict) and candidate.get("id"):
-                            info = candidate
-                            break
-                except (requests.RequestException, ValueError):
-                    continue
+            try:
+                resp = requests.get(env["url"] + "/api/users/me", headers=immich_headers(key_env),
+                                    timeout=HTTP_TIMEOUT)
+                if resp.status_code == 200:
+                    candidate = resp.json()
+                    if isinstance(candidate, dict) and candidate.get("id"):
+                        info = candidate
+            except (requests.RequestException, ValueError):
+                pass
         owners.append({
             "key_idx": idx,
             "id": info.get("id") or "",
@@ -307,13 +300,10 @@ def upload_new_asset(env, path, name, file_created_at, file_modified_at, mime):
     is 'created' or 'duplicate', or (None, error_string) on failure."""
     url = f"{env['url']}/api/assets"
     now = utcnow_iso()
-    device_asset_id = f"recompress-{uuid4().hex}"
     try:
         with open(path, "rb") as fh:
             files = {"assetData": (name, fh, mime)}
-            data = {"deviceAssetId": device_asset_id,
-                    "deviceId": "immich-recompress-ui",
-                    "fileCreatedAt": file_created_at or now,
+            data = {"fileCreatedAt": file_created_at or now,
                     "fileModifiedAt": file_modified_at or now,
                     "filename": name}
             resp = requests.post(url, headers={"x-api-key": env["api_key"]},
@@ -400,12 +390,12 @@ def fetch_asset(env, asset_id):
 
 
 def update_asset(env, asset_id, **fields):
-    """PUT updateAsset with the given fields (e.g. livePhotoVideoId, visibility).
-    Returns True/False."""
+    """PATCH updateAsset with the given fields (e.g. livePhotoVideoId, visibility).
+    Immich accepts PATCH since v3.0 and drops PUT in v5. Returns True/False."""
     url = f"{env['url']}/api/assets/{asset_id}"
     headers = {**immich_headers(env), "Content-Type": "application/json"}
     try:
-        r = requests.put(url, headers=headers, json=fields, timeout=HTTP_TIMEOUT)
+        r = requests.patch(url, headers=headers, json=fields, timeout=HTTP_TIMEOUT)
         return r.status_code in (200, 201, 204)
     except requests.RequestException:
         return False
@@ -421,19 +411,14 @@ def set_live_photo_link(env, image_id, video_id):
 def detect_immich_version(env):
     if not env["url"] or not env["api_key"]:
         return None
-    for path in ("/api/server/version", "/api/server-info/version", "/api/server-info"):
-        try:
-            resp = requests.get(env["url"] + path, headers=immich_headers(env), timeout=HTTP_TIMEOUT)
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict):
-                    if {"major", "minor", "patch"} <= set(data.keys()):
-                        return f"{data['major']}.{data['minor']}.{data['patch']}"
-                    ver = data.get("version") or data.get("serverVersion")
-                    if ver:
-                        return str(ver)
-        except (requests.RequestException, ValueError):
-            continue
+    try:
+        resp = requests.get(env["url"] + "/api/server/version", headers=immich_headers(env),
+                            timeout=HTTP_TIMEOUT)
+        data = resp.json() if resp.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+    if isinstance(data, dict) and {"major", "minor", "patch"} <= data.keys():
+        return f"{data['major']}.{data['minor']}.{data['patch']}"
     return None
 
 
@@ -504,7 +489,10 @@ def _search_page(env, body):
 
 
 def search_metadata_all(env, body, max_pages=100):
-    """Return a complete legacy scan or fail, including on page-limit exhaustion."""
+    """Return a complete page-based scan or fail, including on page-limit exhaustion.
+
+    Only for Immich 3.0 and 3.1: the flat search fields are deprecated since 3.2.
+    """
     items, seen = [], set()
     page = 1
     for _ in range(max_pages):
@@ -532,9 +520,8 @@ def search_metadata_filtered(env, asset_filter, max_pages=100):
     """Return every result from Immich's cursor-based structured search API.
 
     The structured and legacy search request formats are mutually exclusive.
-    Date-constrained scans use this helper so their requested constraints are
-    never silently dropped when a server rejects the newer API shape.
-    Unlike the legacy search, Immich includes the trash unless told otherwise.
+    Unlike the legacy search, Immich includes the trash and assets whose metadata
+    is not extracted yet, so both are left out here.
     """
     asset_filter = {"trashedAt": {"eq": None}, **asset_filter}
     items, seen = [], set()
@@ -544,7 +531,7 @@ def search_metadata_filtered(env, asset_filter, max_pages=100):
         if cursor:
             body["cursor"] = cursor
         block = _search_page(env, body)
-        items.extend(block["items"])
+        items.extend(item for item in block["items"] if item.get("exifInfo"))
         if "nextCursor" not in block:
             raise StructuredSearchError("Immich omitted structured-search pagination. Immich 3.2+ is required.")
         cursor = block["nextCursor"]
@@ -592,20 +579,28 @@ def motion_summary(env, still, vasset, vsize):
 
 
 def collect_motion_photos(env, key_indices, min_bytes, user_filter, search_filter,
-                          capture_filter=None, legacy_capture_filter=None):
+                          still_filter=None, legacy_capture_filter=None):
     """List Live/motion photos. The still IMAGE asset carries livePhotoVideoId;
     the reclaimable bytes live on the hidden VIDEO component. Returns summaries
-    whose `size` is the motion-video size (what stripping would free)."""
+    whose `size` is the motion-video size (what stripping would free).
+
+    `still_filter` is the structured filter for the stills. Without it the scan
+    uses the legacy search, optionally narrowed by `legacy_capture_filter`."""
     # Hidden video components keyed by id, so we can look up sizes without an
     # extra request per photo. A capture-date filter applies to the still, not
     # its linked clip, so only fetch the linked clips for matching stills.
     video_map = {}
-    has_capture_filter = capture_filter is not None or legacy_capture_filter is not None
+    has_capture_filter = "takenAt" in (still_filter or {}) or bool(legacy_capture_filter)
     if not has_capture_filter:
         for key_idx in key_indices:
             key_env = env_for_key(env, key_idx)
-            for v in search_metadata_all(key_env, {"type": "VIDEO", "visibility": "hidden",
-                                                   "withExif": True}):
+            if still_filter is None:
+                clips = search_metadata_all(key_env, {"type": "VIDEO", "visibility": "hidden",
+                                                      "withExif": True})
+            else:
+                clips = search_metadata_filtered(key_env, {"type": {"eq": "VIDEO"},
+                                                           "visibility": {"eq": "hidden"}})
+            for v in clips:
                 vid = v.get("id")
                 if vid:
                     video_map[vid] = v
@@ -613,16 +608,13 @@ def collect_motion_photos(env, key_indices, min_bytes, user_filter, search_filte
     summaries = []
     for key_idx in key_indices:
         key_env = env_for_key(env, key_idx)
-        if capture_filter is None:
+        if still_filter is None:
             body = {"type": "IMAGE", "isMotion": True, "withExif": True}
-            if user_filter:
-                body["ownerId"] = user_filter
             if legacy_capture_filter:
                 body.update(legacy_capture_filter)
             stills = search_metadata_all(key_env, body)
         else:
-            motion_filter = {**capture_filter, "isMotion": {"eq": True}}
-            stills = search_metadata_filtered(key_env, motion_filter)
+            stills = search_metadata_filtered(key_env, still_filter)
         for still in stills:
             vid = still.get("livePhotoVideoId")
             if not vid:

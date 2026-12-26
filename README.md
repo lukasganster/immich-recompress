@@ -36,7 +36,7 @@ the Immich trash. A local backup is kept until the replacement succeeds.
 
 ## Requirements
 
-- An Immich **3.x.x** server and an **admin** API key. Several keys
+- An Immich **3.x** or **4.x** server and an **admin** API key. Several keys
   (comma-separated) let you browse several users' libraries; the library
   selector shows each owner's Immich profile picture.
 - [`HandBrakeCLI`](https://handbrake.fr/), [`ffmpeg` / `ffprobe`](https://ffmpeg.org/)

@@ -50,8 +50,8 @@ class MotionReplacementTest(unittest.TestCase):
                 ),
             )
         )
-        self.put = self.stack.enter_context(
-            patch("backend.immich_api.requests.put", side_effect=self.update)
+        self.patch = self.stack.enter_context(
+            patch("backend.immich_api.requests.patch", side_effect=self.update)
         )
         self.delete = self.stack.enter_context(
             patch("backend.immich_api.requests.delete", side_effect=self.trash)
@@ -132,7 +132,7 @@ class MotionReplacementTest(unittest.TestCase):
     def test_duplicate_upload_does_not_modify_existing_clip(self):
         self.upload_status = "duplicate"
         self.assertFalse(self.replace())
-        self.put.assert_not_called()
+        self.patch.assert_not_called()
         self.delete.assert_not_called()
         self.assertIsNone(_jobs["still"]["new_id"])
         self.assertEqual(self.link, "old-clip")

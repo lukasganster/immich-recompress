@@ -45,7 +45,7 @@ from backend.immich_api import (
     search_metadata_filtered, StructuredSearchError, supports_structured_search,
     _key_env_for_asset,
 )
-from backend.browse import collect_filtered, discover, metadata_filters
+from backend.browse import build_filter, collect_filtered, discover, metadata_filters
 from backend.jobs import (
     broadcast,
     broadcast_queue_update,
@@ -147,18 +147,6 @@ def _normalise_capture_dates(args):
             if end_exclusive else None
         ),
     }, None
-
-
-def _structured_capture_filter(immich_type, capture_dates):
-    """Build the Immich v3 structured filter for a capture-date browse."""
-    asset_filter = {"type": {"eq": immich_type}}
-    taken_at = {}
-    if capture_dates["start"]:
-        taken_at["gte"] = capture_dates["start"]
-    if capture_dates["end"]:
-        taken_at["lt"] = capture_dates["end"]
-    asset_filter["takenAt"] = taken_at
-    return asset_filter
 
 
 def _legacy_capture_filter(capture_dates):
@@ -355,40 +343,34 @@ def api_assets():
             _asset_key_map.update(assignments)
         _cache_asset_summaries(cache_key, summaries)
         return paginate_summaries(summaries, sort, order, page, per_page)
-    use_structured_search = capture_dates and supports_structured_search(env)
+    # Immich 3.0 and 3.1 only know the page-based search with flat fields.
+    asset_filter = (build_filter(media, metadata, capture_dates)
+                    if supports_structured_search(env) else None)
 
     if media == "motionphoto":
         try:
             summaries = collect_motion_photos(
                 env, key_indices, min_bytes, user_filter, search_filter,
-                _structured_capture_filter("IMAGE", capture_dates) if use_structured_search else None,
-                _legacy_capture_filter(capture_dates) if capture_dates and not use_structured_search else None)
+                asset_filter,
+                _legacy_capture_filter(capture_dates) if capture_dates and asset_filter is None else None)
         except StructuredSearchError as exc:
             return jsonify({"error": str(exc)}), 502
         _cache_asset_summaries(cache_key, summaries)
         return paginate_summaries(summaries, sort, order, page, per_page)
 
+    legacy_body = {"type": immich_type, "withExif": True}
+    if capture_dates:
+        legacy_body.update(_legacy_capture_filter(capture_dates))
     # collected is a list of (asset_dict, key_idx) tuples
     collected: list = []
     for key_idx in key_indices:
         key_env = env_for_key(env, key_idx)
-        if capture_dates and use_structured_search:
-            try:
-                for asset in search_metadata_filtered(
-                    key_env, _structured_capture_filter(immich_type, capture_dates)):
-                    collected.append((asset, key_idx))
-            except StructuredSearchError as exc:
-                return jsonify({"error": str(exc)}), 502
-            continue
-        body = {"type": immich_type, "withExif": True}
-        if capture_dates:
-            body.update(_legacy_capture_filter(capture_dates))
-        if user_filter:
-            body["ownerId"] = user_filter
         try:
-            collected.extend((asset, key_idx) for asset in search_metadata_all(key_env, body))
+            found = (search_metadata_filtered(key_env, asset_filter) if asset_filter is not None
+                     else search_metadata_all(key_env, legacy_body))
         except StructuredSearchError as exc:
             return jsonify({"error": str(exc)}), 502
+        collected.extend((asset, key_idx) for asset in found)
 
     # Populate the asset→key map so per-asset operations use the right key.
     with _asset_key_lock:
@@ -621,21 +603,17 @@ def api_thumbnail(asset_id):
         return Response("Not configured", status=503)
     key_env = _key_env_for_asset(env, asset_id)
     size = request.args.get("size", "preview")
-    candidates = [
-        (env["url"] + f"/api/assets/{asset_id}/thumbnail", {"size": size}),
-        (env["url"] + f"/api/asset/thumbnail/{asset_id}", {"size": size}),
-    ]
-    for url, params in candidates:
-        try:
-            resp = requests.get(url, headers=immich_headers(key_env), params=params,
-                                stream=True, timeout=HTTP_TIMEOUT)
-        except requests.RequestException:
-            continue
-        if resp.status_code == 200:
-            content_type = resp.headers.get("Content-Type", "image/jpeg")
-            return Response(stream_with_context(resp.iter_content(chunk_size=65536)),
-                            content_type=content_type)
-    return Response("Thumbnail unavailable", status=502)
+    try:
+        resp = requests.get(env["url"] + f"/api/assets/{asset_id}/thumbnail",
+                            headers=immich_headers(key_env), params={"size": size},
+                            stream=True, timeout=HTTP_TIMEOUT)
+    except requests.RequestException:
+        return Response("Thumbnail unavailable", status=502)
+    if resp.status_code != 200:
+        return Response("Thumbnail unavailable", status=502)
+    content_type = resp.headers.get("Content-Type", "image/jpeg")
+    return Response(stream_with_context(resp.iter_content(chunk_size=65536)),
+                    content_type=content_type)
 
 
 @bp.route("/api/playback/<asset_id>")
