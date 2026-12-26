@@ -23,8 +23,11 @@ Find the large videos and photos in your [Immich](https://immich.app/) library,
   distance (0 to 25). Distance 0 is the default and preserves exact JPEG
   reconstruction (`djxl photo.jxl restored.jpg`). Positive distances use lossy
   compression; 1 aims to be visually lossless, and higher values trade quality
-  for smaller files. Both JPEG XL modes skip non-JPEG originals and files below
-  the minimum savings.
+  for smaller files. Encoder effort (1 to 9, default 7) trades time for size:
+  higher is slower and usually smaller. At distance 0 it does not change quality
+  and makes little difference in size. At positive distances, 8 and 9 can need
+  several GB of memory for a large photo, and some photos get larger than at 7.
+  Both JPEG XL modes skip non-JPEG originals and files below the minimum savings.
 - Strip the hidden motion video from Live Photos.
 - **Review** every result (size, savings, preview) before it replaces the original.
 - Queue with live download and encode progress, configurable parallel jobs and

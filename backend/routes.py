@@ -732,6 +732,11 @@ def api_enqueue():
             or not isinstance(photo_jxl_distance, (int, float))
             or not 0 <= photo_jxl_distance <= 25):
         return jsonify({"error": "JPEG XL distance must be a number from 0 to 25"}), 400
+    photo_jxl_effort = body.get("photo_jxl_effort", 7)
+    if (isinstance(photo_jxl_effort, bool)
+            or not isinstance(photo_jxl_effort, int)
+            or not 1 <= photo_jxl_effort <= 9):
+        return jsonify({"error": "JPEG XL effort must be a whole number from 1 to 9"}), 400
 
     params = {
         "media": default_media,
@@ -740,6 +745,7 @@ def api_enqueue():
         "photo_target_savings": body.get("photo_target_savings", 40),
         "photo_format": photo_format,
         "photo_jxl_distance": photo_jxl_distance,
+        "photo_jxl_effort": photo_jxl_effort,
         "compress_raw": bool(body.get("compress_raw", False)),
         "preset": body.get("preset", "medium"),
         "threads": _clamp_threads(body.get("threads")),

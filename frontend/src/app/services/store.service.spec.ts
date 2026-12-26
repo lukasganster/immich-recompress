@@ -165,6 +165,28 @@ describe('StoreService', () => {
     }
   });
 
+  it('persists JPEG XL effort', () => {
+    store.settings.update(s => ({ ...s, photo_jxl_effort: 9 }));
+    store.saveSettings();
+    store.settings.update(s => ({ ...s, photo_jxl_effort: 7 }));
+    store.loadFromStorage();
+    expect(store.settings().photo_jxl_effort).toBe(9);
+  });
+
+  it('uses effort 7 for older or invalid saved settings and keeps the rest', () => {
+    for (const value of [undefined, null, 0, 10, 7.5, '9', true]) {
+      localStorage.setItem('immich_settings', JSON.stringify({
+        photo_format: 'jxl', photo_jxl_distance: 1.5, quality: 28, min_savings: 25,
+        photo_jxl_effort: value,
+      }));
+      store.loadFromStorage();
+      expect(store.settings()).toMatchObject({
+        photo_format: 'jxl', photo_jxl_distance: 1.5, quality: 28, min_savings: 25,
+        photo_jxl_effort: 7,
+      });
+    }
+  });
+
   it('keeps JPEG as the default and exposes JPEG XL tool availability', () => {
     expect(store.settings().photo_format).toBe('jpeg');
     store.applyCapabilities({ encoders: [], cpu_count: 2, jpeg_xl: true });

@@ -76,6 +76,12 @@ export class SettingsPanelComponent {
     }
   }
 
+  onJxlEffort(value: number | null): void {
+    if (value !== null && Number.isFinite(value)) {
+      this.update({ photo_jxl_effort: Math.min(9, Math.max(1, Math.round(value))) });
+    }
+  }
+
   /** Switching encoders changes the quality scale, so reset quality to the new
    *  encoder's default rather than carry an out-of-range value across scales. */
   onEncoder(id: string): void {
@@ -110,9 +116,10 @@ export class SettingsPanelComponent {
 
   get photoSummary(): string {
     if (this.s.photo_format === 'jxl') {
-      return this.s.photo_jxl_distance > 0
-        ? `JPEG XL · lossy · distance ${this.s.photo_jxl_distance}`
-        : 'JPEG XL · lossless';
+      const mode = this.s.photo_jxl_distance > 0
+        ? `lossy · distance ${this.s.photo_jxl_distance}`
+        : 'lossless';
+      return `JPEG XL · ${mode} · effort ${this.s.photo_jxl_effort}`;
     }
     return `JPEG · −${this.s.photo_target_savings}% target${this.s.compress_raw ? ' · RAW→JPEG' : ''}`;
   }

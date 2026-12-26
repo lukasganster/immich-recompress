@@ -34,7 +34,7 @@ describe('Photo output settings', () => {
     expect(element.querySelector('#compressRaw')).toBeNull();
     expect(element.textContent).not.toContain('Target Savings:');
     expect(element.textContent).toContain('Savings vary by photo');
-    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossless');
+    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossless · effort 7');
   });
 
   it('sets a fractional lossy distance and restores the lossless setting', async () => {
@@ -53,7 +53,7 @@ describe('Photo output settings', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(store.settings().photo_jxl_distance).toBe(1.5);
-    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossy · distance 1.5');
+    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossy · distance 1.5 · effort 7');
     expect(element.querySelector('#compressRaw')).toBeNull();
     expect(element.querySelector('#setTargetSavings')).toBeNull();
     expect(element.textContent).toContain('Positive values use lossy compression');
@@ -63,7 +63,7 @@ describe('Photo output settings', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(store.settings().photo_jxl_distance).toBe(0);
-    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossless');
+    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossless · effort 7');
   });
 
   it('restores the stored distance after clearing or entering out-of-range values', async () => {
@@ -85,6 +85,46 @@ describe('Photo output settings', () => {
       input.dispatchEvent(new Event('blur'));
       await fixture.whenStable();
       expect(store.settings().photo_jxl_distance).toBe(expected);
+      expect(input.value).toBe(String(expected));
+    }
+  });
+
+  it('sets the effort within 1 to 9 and explains the trade-off', async () => {
+    TestBed.configureTestingModule({ imports: [SettingsPanelComponent] });
+    const fixture = TestBed.createComponent(SettingsPanelComponent);
+    const store = TestBed.inject(StoreService);
+    store.jpegXlAvailable.set(true);
+    fixture.componentInstance.open.set(true);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const element: HTMLElement = fixture.nativeElement;
+    expect(element.querySelector('#setJxlEffort')).toBeNull();
+
+    store.settings.update(s => ({ ...s, photo_format: 'jxl' }));
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(element.querySelector('label[for="setJxlEffort"]')!.textContent).toBe('Effort: 7 (default)');
+    expect(element.querySelector('#jxlEffortHelp')!.textContent).toContain('slower');
+    expect(element.querySelector('#jxlEffortHelp')!.textContent)
+      .toContain('At distance 0, effort does not change quality');
+
+    const slider = element.querySelector<HTMLInputElement>('#setJxlEffort')!;
+    slider.value = '9';
+    slider.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(store.settings().photo_jxl_effort).toBe(9);
+    expect(fixture.componentInstance.photoSummary).toBe('JPEG XL · lossless · effort 9');
+
+    const input = element.querySelector<HTMLInputElement>('input[aria-label="JPEG XL effort value"]')!;
+    for (const [entered, expected] of [['10', 9], ['', 9], ['0', 1], ['4.6', 5]] as const) {
+      input.value = entered;
+      input.dispatchEvent(new Event('input'));
+      await fixture.whenStable();
+      fixture.detectChanges();
+      input.dispatchEvent(new Event('blur'));
+      await fixture.whenStable();
+      expect(store.settings().photo_jxl_effort).toBe(expected);
       expect(input.value).toBe(String(expected));
     }
   });

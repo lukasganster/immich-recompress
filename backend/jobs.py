@@ -85,6 +85,7 @@ def new_job(asset_id, params):
         "photo_target_savings": params.get("photo_target_savings", 40),
         "photo_format": params.get("photo_format", "jpeg"),
         "photo_jxl_distance": params.get("photo_jxl_distance", 0),
+        "photo_jxl_effort": params.get("photo_jxl_effort", 7),
         "compress_raw": params.get("compress_raw", False),
         "preset": params.get("preset", "medium"),
         "threads": params.get("threads"),
@@ -746,7 +747,7 @@ def compress_image_to_target(src, out, old_size, target_pct, asset_id):
     return False, None, 0.0
 
 
-def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0):
+def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0, effort=7):
     """Encode JPEG to JPEG XL, optionally rendering the result for review."""
     # cjxl ignores --lossless_jpeg for non-JPEG input and defaults to a lossy
     # pixel encode. Check the actual file before promising JPEG reconstruction.
@@ -756,13 +757,19 @@ def _encode_jxl_image(src, out, asset_id, threads=None, preview=True, distance=0
                 return False, "JPEG XL requires JPEG file contents"
     except OSError as exc:
         return False, str(exc)
-    commands = [build_cjxl_cmd(src, out, threads, distance=distance)]
+    # High effort can take many minutes on a large photo. Like HandBrake, cjxl
+    # has no time limit and stops when the job is cancelled.
+    commands = [(build_cjxl_cmd(src, out, threads, distance=distance, effort=effort), None)]
     if preview:
-        commands.append(["djxl", out, image_preview_path(out)])
-    for cmd in commands:
-        rc, output = _run_killable(cmd, asset_id)
+        commands.append((["djxl", out, image_preview_path(out)], 300))
+    for cmd, timeout in commands:
+        rc, output = _run_killable(cmd, asset_id, timeout=timeout)
         if rc != 0 or is_cancelled(asset_id):
             tail = [line for line in output.splitlines() if line.strip()]
+            # Killed from outside, usually by the kernel when memory runs out. The
+            # last output line would then only be cjxl's normal start message.
+            if rc == -9 and tail[-1:] != ["Timeout"] and not is_cancelled(asset_id):
+                return False, f"{cmd[0]} was killed, possibly because memory ran out"
             return False, tail[-1] if tail else f"{cmd[0]} failed"
         destination = cmd[2]
         if not os.path.isfile(destination) or os.path.getsize(destination) == 0:
@@ -802,6 +809,7 @@ def process_image_job(env, asset_id, params):
     target_savings = params.get("photo_target_savings", 40)
     photo_format = params.get("photo_format", "jpeg")
     jxl_distance = params.get("photo_jxl_distance", 0)
+    jxl_effort = params.get("photo_jxl_effort", 7)
     is_jxl = photo_format == "jxl"
     output_ext = ".jxl" if is_jxl else ".jpg"
     output_mime = "image/jxl" if is_jxl else "image/jpeg"
@@ -874,7 +882,7 @@ def process_image_job(env, asset_id, params):
         return
 
     jxl_setting = (f"lossy, distance {jxl_distance}" if jxl_distance > 0
-                   else "lossless JPEG reconstruction")
+                   else "lossless JPEG reconstruction") + f", effort {jxl_effort}"
     update_job(asset_id, status="encoding", progress=0.0,
                log=(f"Compressing photo to JPEG XL ({jxl_setting})" if is_jxl else
                     f"Compressing photo (target ~{float(target_savings):.0f}%)"))
@@ -883,7 +891,7 @@ def process_image_job(env, asset_id, params):
     if is_jxl:
         ok, err = _encode_jxl_image(
             src_path, out_path, asset_id, params.get("threads"),
-            preview=confirm or not replace, distance=jxl_distance)
+            preview=confirm or not replace, distance=jxl_distance, effort=jxl_effort)
         used_q = jxl_setting
         if not ok:
             update_job(asset_id, log=f"JPEG XL: {err}")

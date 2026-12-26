@@ -154,6 +154,23 @@
                 and allows exact JPEG reconstruction. Positive values use lossy compression;
                 1 aims to be visually lossless. Higher values trade quality for smaller files.</small>
             </div>
+
+            <div class="field full">
+              <label for="setJxlEffort">Effort: {{ s.photo_jxl_effort }}{{ s.photo_jxl_effort === 7 ? ' (default)' : '' }}</label>
+              <div class="rangewrap">
+                <input id="setJxlEffort" type="range" min="1" max="9" step="1"
+                  [ngModel]="s.photo_jxl_effort" (ngModelChange)="onJxlEffort($event)"
+                  aria-describedby="jxlEffortHelp" />
+                <input #jxlEffortValue type="number" min="1" max="9" step="1" class="num-input"
+                  aria-label="JPEG XL effort value" aria-describedby="jxlEffortHelp"
+                  [ngModel]="s.photo_jxl_effort" (ngModelChange)="onJxlEffort($event)"
+                  (blur)="jxlEffortValue.value = s.photo_jxl_effort.toString()" />
+              </div>
+              <small id="jxlEffortHelp">Higher is slower and usually gives smaller files. At distance 0,
+                effort does not change quality and makes little difference in size. At positive
+                distances, 8 and 9 can take minutes and several GB of memory for a large photo,
+                and some photos get larger than at 7.</small>
+            </div>
             }
 
             @if (s.photo_format === 'jpeg') {
