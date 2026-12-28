@@ -198,7 +198,7 @@ class ConcurrencyTest(unittest.TestCase):
             "/api/enqueue",
             json={
                 "ids": [VIDEO, PHOTO],
-                "names": {VIDEO: "video.mov", PHOTO: "photo.png"},
+                "names": {VIDEO: "video.mov", PHOTO: "photo.heic"},
                 "medias": {VIDEO: "video", PHOTO: "image"},
             },
         )
@@ -275,7 +275,7 @@ class ConcurrencyTest(unittest.TestCase):
             def stream(chunk_size):
                 stages.append(("download", MOTION if aid == CLIP else aid))
                 download_barrier.wait(timeout=2)
-                yield b"abcd"
+                yield b"\xff\xd8\xffd"
 
             response.iter_content.side_effect = stream
             return response

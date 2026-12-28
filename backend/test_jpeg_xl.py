@@ -45,10 +45,10 @@ class PhotoOutputTest(unittest.TestCase):
         self.client = app.test_client()
 
     def download_original(self, env, asset_id, path, **kwargs):
-        Path(path).write_bytes(b"original jpeg" * 100)
+        Path(path).write_bytes(b"\xff\xd8\xfforiginal" * 100)
         return True, ""
 
-    def encode(self, src, out, asset_id, threads, preview=True, distance=0, effort=7):
+    def encode(self, src, out, asset_id, threads, preview=True, distance=0, effort=7, pixels=False):
         Path(out).write_bytes(b"encoded jxl" * 50)
         if preview:
             Path(image_preview_path(out)).write_bytes(b"png-preview")
@@ -86,21 +86,21 @@ class PhotoOutputTest(unittest.TestCase):
         self.assertEqual(self.replace.call_args.kwargs["mime"], "image/jxl")
         self.assertFalse(self.preview.exists())
         backup = self.directory / "backup" / f"{self.asset_id}_holiday.JPEG"
-        self.assertEqual(backup.read_bytes(), b"original jpeg" * 100)
+        self.assertEqual(backup.read_bytes(), b"\xff\xd8\xfforiginal" * 100)
         self.assertEqual(job["_backup_path"], str(backup))
 
     def test_lossy_distance_reaches_encoder_and_review(self):
         job = self.process(photo_jxl_distance=1.5, photo_target_savings="not applicable")
         self.assertEqual(job["status"], "review")
         self.assertEqual(job["photo_jxl_distance"], 1.5)
-        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 1.5, "effort": 7})
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 1.5, "effort": 7, "pixels": False})
         self.assertEqual(job["_output_mime"], "image/jxl")
         self.assertEqual(job["_upload_name"], "holiday.jxl")
         self.assertTrue(self.preview.exists())
 
     def test_lossy_automatic_replacement_skips_preview_and_uses_jxl_mime(self):
         self.process(photo_jxl_distance=2, confirm=False)
-        self.assertEqual(self.encoder.call_args.kwargs, {"preview": False, "distance": 2, "effort": 7})
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": False, "distance": 2, "effort": 7, "pixels": False})
         self.assertEqual(self.replace.call_args.kwargs["mime"], "image/jxl")
 
     def test_effort_reaches_encoder_job_and_log(self):
@@ -108,7 +108,7 @@ class PhotoOutputTest(unittest.TestCase):
             job = self.process(photo_jxl_effort=9)
         self.assertEqual(job["status"], "review")
         self.assertEqual(job["photo_jxl_effort"], 9)
-        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 0, "effort": 9})
+        self.assertEqual(self.encoder.call_args.kwargs, {"preview": True, "distance": 0, "effort": 9, "pixels": False})
         logs = [call.kwargs.get("log") for call in update.call_args_list]
         self.assertIn("Compressing photo to JPEG XL (lossless JPEG reconstruction, effort 9)", logs)
 
@@ -142,10 +142,11 @@ class PhotoOutputTest(unittest.TestCase):
                 self.assertIn("libjxl-tools", job["log"])
         self.download.assert_not_called()
 
-    def test_non_jpeg_inputs_are_not_converted_even_with_raw_enabled(self):
-        for name in ("photo.dng", "photo.png", "photo.heic", "photo.jxl"):
+    def test_formats_without_a_safe_decoder_are_skipped(self):
+        for name in ("photo.heic", "photo.avif", "photo.gif"):
             with self.subTest(name=name):
-                self.assertEqual(self.process(name=name, compress_raw=True)["status"], "skipped")
+                job = self.process(name=name, compress_raw=True)
+                self.assertEqual((job["status"], job["skip_reason"]), ("skipped", "no decoder"))
         self.download.assert_not_called()
         self.encoder.assert_not_called()
 
@@ -223,6 +224,33 @@ class PhotoOutputTest(unittest.TestCase):
         self.assertNotIn(self.asset_id, _queue_order)
         self.assertNotIn(self.asset_id, _jobs)
 
+    def test_invalid_max_megapixels_and_chroma_are_rejected(self):
+        for setting in ({"photo_max_mp": -1}, {"photo_max_mp": "5"}, {"photo_max_mp": True},
+                        {"photo_max_mp": float("nan")}, {"photo_max_mp": float("inf")},
+                        {"photo_jpeg_chroma": "422"}, {"photo_jpeg_chroma": None}):
+            with self.subTest(setting=setting):
+                response = self.client.post("/api/enqueue", json={
+                    "ids": [self.asset_id], "media": "image", **setting})
+                self.assertEqual(response.status_code, 400)
+        self.assertNotIn(self.asset_id, _jobs)
+
+    def test_enqueue_keeps_max_megapixels_and_chroma(self):
+        for setting, expected in (({}, (None, "source")),
+                                  ({"photo_max_mp": 0}, (None, "source")),
+                                  ({"photo_max_mp": 12.5, "photo_jpeg_chroma": "444"},
+                                   (12.5, "444"))):
+            with (
+                self.subTest(setting=setting),
+                patch("backend.routes.schedule_job"),
+                patch("backend.routes.broadcast_queue_update"),
+            ):
+                _jobs.pop(self.asset_id, None)
+                response = self.client.post("/api/enqueue", json={
+                    "ids": [self.asset_id], "media": "image", **setting})
+                self.assertEqual(response.status_code, 200)
+                job = _jobs[self.asset_id]
+                self.assertEqual((job["photo_max_mp"], job["photo_jpeg_chroma"]), expected)
+
     def test_invalid_effort_is_rejected_before_enqueue(self):
         for value in (0, 10, -1, 7.5, 7.0, None, True, "7", [], {}, float("nan"), float("inf")):
             with self.subTest(value=value):
@@ -287,7 +315,7 @@ class JpegXlCommandTest(unittest.TestCase):
                 Path(cmd[2]).write_bytes(b"output")
                 return 0, ""
 
-            with patch("backend.jobs._run_killable", side_effect=run) as runner:
+            with patch("backend.jobs.run_killable", side_effect=run) as runner:
                 ok, error = _encode_jxl_image(str(src), str(out), "slow-encode", effort=9)
             self.assertTrue(ok, error)
             limits = {call.args[0][0]: call.kwargs["timeout"] for call in runner.call_args_list}
@@ -302,7 +330,7 @@ class JpegXlCommandTest(unittest.TestCase):
                     ("JPEG XL encoder\nEncoding [VarDCT, effort: 9]", "cjxl was killed, possibly because memory ran out"),
                     ("Encoding\nTimeout", "Timeout")):
                 with (self.subTest(expected=expected),
-                      patch("backend.jobs._run_killable", return_value=(-9, output))):
+                      patch("backend.jobs.run_killable", return_value=(-9, output))):
                     self.assertEqual(_encode_jxl_image(str(src), str(Path(tmp) / "out.jxl"), "killed"),
                                      (False, expected))
 

@@ -1,8 +1,10 @@
-import { ChangeDetectionStrategy, Component, effect, inject, output, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, effect, inject, output, signal, untracked } from '@angular/core';
 import { NgClass } from '@angular/common';
 import {
   mdiArrowRight,
   mdiCheck,
+  mdiChevronLeft,
+  mdiChevronRight,
   mdiClose,
   mdiDeleteOutline,
   mdiEyeOutline,
@@ -14,6 +16,9 @@ import { StoreService } from '../../services/store.service';
 import { ApiService } from '../../services/api.service';
 import { JobPublic, JobStatus } from '../../models/api.models';
 import { CANCELLABLE, statusLabel, WAITING } from '../../utils/job-status';
+import { replacedSizes, savedBytes, savedPercent } from '../../utils/saved-size';
+
+export const REVIEW_PAGE_SIZE = 10;
 
 @Component({
   selector: 'app-queue-panel',
@@ -28,7 +33,10 @@ export class QueuePanelComponent {
   private readonly api = inject(ApiService);
 
   readonly mdiArrowRight = mdiArrowRight;
+  readonly REVIEW_PAGE_SIZE = REVIEW_PAGE_SIZE;
   readonly mdiCheck = mdiCheck;
+  readonly mdiChevronLeft = mdiChevronLeft;
+  readonly mdiChevronRight = mdiChevronRight;
   readonly mdiClose = mdiClose;
   readonly mdiDeleteOutline = mdiDeleteOutline;
   readonly mdiEyeOutline = mdiEyeOutline;
@@ -38,10 +46,31 @@ export class QueuePanelComponent {
   readonly reviewRequested = output<string>();
   readonly jobsRefresh = output<void>();
 
+  /** The page the user asked for. Read currentReviewPage, which stays in range. */
+  readonly reviewPage = signal(1);
+  readonly reviewPageCount = computed(() =>
+    Math.max(1, Math.ceil(this.reviewJobs.length / REVIEW_PAGE_SIZE)));
+  readonly currentReviewPage = computed(() => Math.min(this.reviewPage(), this.reviewPageCount()));
+
   /** The bulk replace is waiting for its second click. */
   readonly confirmingAll = signal(false);
 
+  /** Reviews whose card has been on screen since they reached the bench. */
+  private readonly seenReviews = signal<ReadonlySet<string>>(new Set());
+  /** Reviews on a page not opened yet. Replace all waits until there are none. */
+  readonly unseenReviews = computed(() =>
+    this.reviewJobs.filter(([id]) => !this.seenReviews().has(id)).length);
+
   constructor() {
+    effect(() => {
+      const shown = new Set(this.pagedReviewJobs.map(([id]) => id));
+      const seen = untracked(this.seenReviews);
+      const ids = this.reviewJobs.map(([id]) => id);
+      // A new review was not part of the first click, even if its card is on screen.
+      if (ids.some(id => !seen.has(id))) this.confirmingAll.set(false);
+      // Ids that left the bench are dropped: the same asset can come back with a new result.
+      this.seenReviews.set(new Set(ids.filter(id => seen.has(id) || shown.has(id))));
+    });
     // The bar leaves with the second-to-last review, and must not come back
     // half-confirmed the next time two results land on the bench.
     effect(() => {
@@ -69,6 +98,7 @@ export class QueuePanelComponent {
 
   replaceAll(): void {
     this.confirmingAll.set(false);
+    if (this.unseenReviews()) return;
     const ids = this.reviewJobs.map(([id]) => id);
     this.api.confirmAll(ids).subscribe(() => this.jobsRefresh.emit());
   }
@@ -117,6 +147,7 @@ export class QueuePanelComponent {
     if (j.media === 'motionphoto') {
       return j.motion_action === 'recompress' ? 'Live Photo motion → recompressed' : 'Live Photo → still';
     }
+    if (j.still_kept) return 'Live Photo motion → recompressed';
     if (j.media === 'image') {
       return j.new_codec === 'JPEG XL' || j.photo_format === 'jxl'
         ? `${from} → JPEG XL · .jxl`
@@ -134,6 +165,16 @@ export class QueuePanelComponent {
   /** Jobs waiting on a decision. These get the full side-by-side. */
   get reviewJobs(): [string, JobPublic][] {
     return this.entries().filter(([, j]) => j.status === 'review');
+  }
+
+  /** The reviews shown as cards. Replace all covers every review, once all were shown. */
+  get pagedReviewJobs(): [string, JobPublic][] {
+    const start = (this.currentReviewPage() - 1) * REVIEW_PAGE_SIZE;
+    return this.reviewJobs.slice(start, start + REVIEW_PAGE_SIZE);
+  }
+
+  goToReviewPage(page: number): void {
+    this.reviewPage.set(Math.min(Math.max(1, page), this.reviewPageCount()));
   }
 
   /** Jobs currently holding a server processing slot. */
@@ -160,14 +201,11 @@ export class QueuePanelComponent {
     return this.reviewJobs.reduce((total, [, j]) => total + this.savedBytes(j), 0);
   }
 
-  /** Percent of the original reclaimed by a finished encode. */
-  savedPct(j: JobPublic): number {
-    if (!j.old_size || !j.new_size) return 0;
-    return Math.round((1 - j.new_size / j.old_size) * 100);
-  }
+  readonly replacedSizes = replacedSizes;
+  readonly savedBytes = savedBytes;
 
-  savedBytes(j: JobPublic): number {
-    return Math.max(0, (j.old_size ?? 0) - (j.new_size ?? 0));
+  savedPct(j: JobPublic): number {
+    return Math.round(savedPercent(j));
   }
 
   /** A Live Photo whose motion clip is stripped has no recompressed file to
@@ -191,5 +229,9 @@ export class QueuePanelComponent {
    *  thumbnail. Video renders as a <video> so its first frame is the still. */
   outputUrl(id: string): string {
     return this.api.previewUrl(id);
+  }
+
+  motionUrl(id: string): string {
+    return this.api.motionPreviewUrl(id);
   }
 }

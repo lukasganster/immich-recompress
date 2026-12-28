@@ -2,6 +2,7 @@
      rather than behind a modal. -->
 
 @let review = reviewJobs;
+@let reviewPageJobs = pagedReviewJobs;
 @let running = runningJobs;
 @let waiting = waitingJobs;
 @let finished = finishedJobs;
@@ -21,7 +22,7 @@
   }
 
   <div class="flex flex-col gap-3 px-3 pb-3 empty:hidden">
-    @for (entry of review; track entry[0]) {
+    @for (entry of reviewPageJobs; track entry[0]) {
       @let id = entry[0];
       @let j = entry[1];
       <article class="clamp rounded-2xl border border-warning/30 bg-warning/5 p-4">
@@ -44,7 +45,7 @@
         } @else {
           <div class="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
             <div class="min-w-0">
-              <span class="lbl mb-1.5 block">Original</span>
+              <span class="lbl mb-1.5 block">{{ j.still_kept ? 'Photo, kept' : 'Original' }}</span>
               <div class="frame">
                 <img [src]="thumbUrl(id)" alt="" loading="lazy"
                   (error)="$any($event.target).classList.add('hidden')" />
@@ -53,9 +54,12 @@
               <div class="spec"><span>Codec</span><b>{{ (j.codec || '—').toUpperCase() }}</b></div>
             </div>
             <div class="min-w-0">
-              <span class="lbl mb-1.5 block">Recompressed</span>
+              <span class="lbl mb-1.5 block">{{ j.still_kept ? 'Recompressed motion video' : 'Recompressed' }}</span>
               <div class="frame">
-                @if (j.media === 'image') {
+                @if (j.still_kept) {
+                  <video [src]="motionUrl(id)" controls preload="metadata" playsinline
+                    aria-label="Recompressed motion video"></video>
+                } @else if (j.media === 'image') {
                   <img [src]="outputUrl(id)" alt="The recompressed image" loading="lazy"
                     (error)="$any($event.target).classList.add('hidden')" />
                 } @else {
@@ -64,8 +68,23 @@
                     (error)="$any($event.target).classList.add('hidden')"></video>
                 }
               </div>
-              <div class="text-lg font-semibold tracking-tight text-success">{{ humanMB(j.new_size) }}</div>
+              <div class="text-lg font-semibold tracking-tight text-success">{{ humanMB(j.still_kept ? j.video_new_size : j.new_size) }}</div>
               <div class="spec"><span>Format</span><b>{{ formatLabel(j) }}</b></div>
+              @if (j.still_kept) {
+                <div class="spec"><span>Photo</span><b>Kept, not smaller</b></div>
+              }
+              @if (j.video_new_size != null) {
+                <div class="spec"><span>Motion video</span>
+                  <b>{{ humanMB(j.video_old_size) }} → {{ humanMB(j.video_new_size) }}</b></div>
+                @if (!j.still_kept) {
+                  <div class="frame mt-2">
+                    <video [src]="motionUrl(id)" controls preload="metadata" playsinline
+                      aria-label="Recompressed motion video"></video>
+                  </div>
+                }
+              } @else if (j.motion_note) {
+                <div class="spec"><span>Motion</span><b>{{ j.motion_note }}</b></div>
+              }
             </div>
           </div>
         }
@@ -100,6 +119,20 @@
     }
   </div>
 
+  @if (review.length > REVIEW_PAGE_SIZE) {
+    <div class="flex items-center justify-center gap-1 px-3 pb-3 text-sm text-muted" role="group" aria-label="Review pages">
+      <button type="button" class="icon-btn sm" aria-label="Previous reviews" title="Previous reviews"
+        [disabled]="currentReviewPage() <= 1" (click)="goToReviewPage(currentReviewPage() - 1)">
+        <app-icon [path]="mdiChevronLeft" [size]="20" />
+      </button>
+      <span class="px-1">{{ currentReviewPage() }} of {{ reviewPageCount() }}</span>
+      <button type="button" class="icon-btn sm" aria-label="Next reviews" title="Next reviews"
+        [disabled]="currentReviewPage() >= reviewPageCount()" (click)="goToReviewPage(currentReviewPage() + 1)">
+        <app-icon [path]="mdiChevronRight" [size]="20" />
+      </button>
+    </div>
+  }
+
   @if (review.length > 1) {
     <!-- Two steps, per product principle 2. The second step's buttons sit
          clear of the first one, so a double click cannot confirm. Stays in
@@ -111,10 +144,17 @@
         <button class="btn destruct" (click)="replaceAll()">Replace {{ review.length }}</button>
         <button class="btn ghost" (click)="confirmingAll.set(false)">Cancel</button>
       } @else {
-        <button class="btn destruct" (click)="confirmingAll.set(true)">Replace all media ({{ review.length }})</button>
+        <button class="btn destruct" [disabled]="unseenReviews() > 0"
+          [attr.aria-describedby]="unseenReviews() ? 'unseen-reviews' : null"
+          (click)="confirmingAll.set(true)">Replace all media ({{ review.length }})</button>
         <span class="flex-1"></span>
         <span class="lbl">Reclaims</span>
         <span class="num text-success">{{ humanMB(reviewSavedBytes) }}</span>
+        @if (unseenReviews()) {
+          <p id="unseen-reviews" class="m-0 w-full text-xs text-muted">
+            Open every review page first. {{ unseenReviews() }} not shown yet.
+          </p>
+        }
       }
     </div>
   }
@@ -206,9 +246,9 @@
             <div class="truncate">{{ j.name || id }}</div>
             @if (saved) {
               <div class="flex items-center gap-1 text-xs text-muted">
-                <span>{{ humanMB(j.old_size) }}</span>
+                <span>{{ humanMB(replacedSizes(j).before) }}</span>
                 <app-icon [path]="mdiArrowRight" [size]="12" />
-                <span>{{ humanMB(j.new_size) }}</span>
+                <span>{{ humanMB(replacedSizes(j).after) }}</span>
                 <span class="ml-1 font-semibold text-success">−{{ savedPct(j) }}%</span>
               </div>
             }

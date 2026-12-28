@@ -17,6 +17,16 @@ Find the large videos and photos in your [Immich](https://immich.app/) library,
 - Browse videos, photos or Live Photos, filtered by size, capture date, album,
   people and location. People can be included or excluded. Videos can be sorted
   by average bitrate, derived from file size and duration.
+- Narrow photos by a size range (min and max MB), a megapixel range, and file
+  format (one toggle per format found, for example TIFF or DNG plus CR2).
+  **JPEG XL: lossless only** lists JPEG XL files repacked from a JPEG without
+  loss, by reading the first part of each file, and caches the answer. Other
+  files can't be confirmed from their header, even ones encoded at distance 0,
+  so they are left out and counted.
+- A finished library scan is kept until you press **Rescan** or apply **Select
+  media**, so new uploads in Immich show up only then. Paging, sorting, searching
+  and the format filter reuse it. The last 8 scans are kept in memory, and a
+  restart clears them.
 - Re-encode videos with HandBrake (x264 / x265 / AV1, optional resolution cap),
   on the GPU when available. See [Hardware acceleration](#hardware-acceleration).
   The quality labels and savings estimate follow each encoder's own scale.
@@ -30,11 +40,36 @@ Find the large videos and photos in your [Immich](https://immich.app/) library,
   higher is slower and usually smaller. At distance 0 it does not change quality
   and makes little difference in size. At positive distances, 8 and 9 can need
   several GB of memory for a large photo, and some photos get larger than at 7.
-  Both JPEG XL modes skip non-JPEG originals and files below the minimum savings.
+- Convert TIFF, PNG, WebP, BMP, JPEG XL and RAW photos to JPEG or JPEG XL. RAW
+  conversion is opt-in. Capture date, GPS and the rest of the metadata are
+  copied with `exiftool`, and a job fails rather than replace a photo whose
+  capture date or GPS didn't survive. HEIC, AVIF and GIF are skipped, and so
+  are animated images and multi-page TIFFs, so no frame or page is lost. The
+  file's contents decide the format, so a PNG named `.jpg` is treated as a PNG.
+- Cap photos at a **Max megapixels** size; larger photos are downscaled with
+  their aspect ratio kept. **JPEG chroma** matches the source by default, so a
+  4:4:4 photo stays 4:4:4; it can also force 4:4:4 or the smaller 4:2:0.
+- Only replace a photo or video when the result is smaller: that is the
+  **Min. Savings** setting. At 0, any smaller result counts; a result that
+  isn't smaller is always skipped.
+- Replacing a Live Photo's still (from the Photos tab) follows the **Motion
+  video** setting: Remove trashes the motion video with the old still, and Keep
+  links the existing motion video to the new photo, so it stays a Live Photo.
+  Recompress also re-encodes the motion video with the Video settings. The
+  still and the video each have to pass Min. Savings on their own: only the
+  parts that pass are replaced, and the review plays the new video. If the
+  photo's motion video changes after the review, nothing is replaced. A Google
+  motion photo (`MVIMG`) has its clip cut off before encoding, since Immich
+  already keeps the clip as the linked video; the local backup keeps the full
+  file. A clip Immich hasn't extracted is only dropped with Remove, and a layout
+  that can't be confirmed is skipped.
+- Ultra HDR photos (a JPEG with a gain map for HDR screens, or a JPEG XL packed
+  from one) are skipped, since converting them would lose the HDR.
 - Optionally tag replaced videos and photos in Immich and leave tagged assets out
   of later scans. See [Tagging recompressed assets](#tagging-recompressed-assets).
 - Strip the hidden motion video from Live Photos.
 - **Review** every result (size, savings, preview) before it replaces the original.
+  **Replace all media** is available once every review page has been shown.
 - Queue with live download and encode progress, configurable parallel jobs and
   persistent job history.
 
@@ -50,8 +85,13 @@ the Immich trash. A local backup is kept until the replacement succeeds.
   several users' libraries; the library selector shows each owner's Immich
   profile picture.
 - [`HandBrakeCLI`](https://handbrake.fr/), [`ffmpeg` / `ffprobe`](https://ffmpeg.org/)
-  and, for JPEG XL, [`cjxl` / `djxl`](https://github.com/libjxl/libjxl) on `PATH`.
-  The Docker image includes all of them.
+  and, for JPEG XL, [`cjxl` / `djxl` / `jxlinfo`](https://github.com/libjxl/libjxl)
+  on `PATH`. The lossless filter and JPEG XL originals need `jxlinfo`.
+  Converting non-JPEG photos also needs [`exiftool`](https://exiftool.org/)
+  with the `IO::Uncompress::Brotli` Perl module (Debian:
+  `libimage-exiftool-perl libio-compress-brotli-perl`), and RAW needs
+  `dcraw_emu` from [LibRaw](https://www.libraw.org/) (`libraw-bin`), or `sips`
+  on macOS. The Docker image includes all of them.
 - Docker, or for local dev: Python 3.9+ and Node 22.23.4 + [pnpm](https://pnpm.io/)
 
 ## Quick start

@@ -6,6 +6,7 @@ import { ApiService } from '../../services/api.service';
 import { StoreService } from '../../services/store.service';
 import { JobPublic } from '../../models/api.models';
 import { qualityTerm } from '../../utils/quality-scale';
+import { savedBytes, savedPercent } from '../../utils/saved-size';
 
 @Component({
   selector: 'app-review-modal',
@@ -59,9 +60,10 @@ export class ReviewModalComponent {
     return mb.toFixed(1) + ' MB';
   }
 
+  readonly savedBytes = savedBytes;
+
   pct(j: JobPublic): string {
-    if (j.old_size == null || j.new_size == null || !j.old_size) return '0';
-    return (100 - (j.new_size / j.old_size * 100)).toFixed(1);
+    return savedPercent(j).toFixed(1);
   }
 
   /** A motion-photo job whose motion video is being recompressed (vs. removed). */
@@ -76,12 +78,21 @@ export class ReviewModalComponent {
         ? 'Live Photo motion → recompressed (HEVC)'
         : 'Live Photo → still (motion video removed)';
     }
+    if (j.still_kept) return 'Live Photo motion → recompressed (HEVC)';
     if (j.media === 'image') {
       return j.new_codec === 'JPEG XL' || j.photo_format === 'jxl'
         ? `${from} → JPEG XL · .jxl`
         : `${from} → JPEG · .jpg`;
     }
     return `${from} → ${this.store.encoderLabel(j.encoder)} · .mp4`;
+  }
+
+  /** Only a JPEG repacked without decoding keeps exact JPEG reconstruction.
+   *  Jobs from before `pixel_path` was recorded fall back to the source format. */
+  losslessLabel(j: JobPublic): string {
+    const repacked = j.pixel_path === false
+      || (j.pixel_path == null && ['JPG', 'JPEG', 'JPE', 'JFIF'].includes(j.codec ?? ''));
+    return repacked ? 'Lossless JPEG reconstruction' : 'Lossless JPEG XL';
   }
 
   /** Encoder summary line: friendly label, quality on its own scale, and preset for
@@ -95,6 +106,10 @@ export class ReviewModalComponent {
 
   previewUrl(id: string): string {
     return this.api.previewUrl(id);
+  }
+
+  motionUrl(id: string): string {
+    return this.api.motionPreviewUrl(id);
   }
 
   /** The untouched original video, streamed from Immich for comparison. */

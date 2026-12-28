@@ -27,7 +27,7 @@
           <div class="grid gap-4 sm:grid-cols-2">
             <figure class="m-0 min-w-0">
               <figcaption class="lbl mb-2 flex justify-between gap-2">
-                <span>Original</span><span>{{ humanMB(j.old_size) }}</span>
+                <span>{{ j.still_kept ? 'Photo, kept' : 'Original' }}</span><span>{{ humanMB(j.old_size) }}</span>
               </figcaption>
               @if (j.media === 'video') {
                 <video class="review-media" controls preload="metadata" playsinline
@@ -39,18 +39,32 @@
             </figure>
             <figure class="m-0 min-w-0">
               <figcaption class="lbl mb-2 flex justify-between gap-2">
-                <span>Recompressed</span><span>{{ humanMB(j.new_size) }}</span>
+                <span>{{ j.still_kept ? 'Recompressed motion video' : 'Recompressed' }}</span>
+                <span>{{ humanMB(j.still_kept ? j.video_new_size : j.new_size) }}</span>
               </figcaption>
-              @if (j.media === 'image') {
+              @if (j.still_kept) {
+                <video class="review-media" data-role="motion" controls preload="metadata" playsinline
+                  [src]="motionUrl(id)" aria-label="Recompressed motion video"></video>
+              } @else if (j.media === 'image') {
                 <img class="review-media" data-role="result" [src]="previewUrl(id)" alt="Preview" />
               } @else {
                 <video class="review-media" data-role="result" controls preload="metadata" playsinline
                   [src]="previewUrl(id)" aria-label="Recompressed video"></video>
               }
             </figure>
+            @if (j.video_new_size != null && !j.still_kept) {
+              <figure class="m-0 min-w-0">
+                <figcaption class="lbl mb-2 flex justify-between gap-2">
+                  <span>Recompressed motion video</span>
+                  <span>{{ humanMB(j.video_old_size) }} → {{ humanMB(j.video_new_size) }}</span>
+                </figcaption>
+                <video class="review-media" data-role="motion" controls preload="metadata" playsinline
+                  [src]="motionUrl(id)" aria-label="Recompressed motion video"></video>
+              </figure>
+            }
           </div>
           <p class="mt-4 mb-0 text-base font-medium text-success">
-            Saves {{ humanMB((j.old_size ?? 0) - (j.new_size ?? 0)) }} (−{{ pct(j) }}%)
+            Saves {{ humanMB(savedBytes(j)) }} (−{{ pct(j) }}%)
           </p>
         }
 
@@ -61,13 +75,16 @@
             <dt class="text-muted">Action</dt><dd class="m-0">{{ formatLabel(j) }}</dd>
           } @else {
             <dt class="text-muted">Format</dt><dd class="m-0">{{ formatLabel(j) }}</dd>
-            @if (j.media === 'image') {
+            @if (j.media === 'image' && !j.still_kept) {
               <dt class="text-muted">Setting</dt>
               <dd class="m-0">{{ j.photo_format === 'jxl' || j.new_codec === 'JPEG XL'
                 ? ((j.photo_jxl_distance ?? 0) > 0
                   ? 'Lossy JPEG XL · distance ' + j.photo_jxl_distance
-                  : 'Lossless JPEG reconstruction') + ' · effort ' + (j.photo_jxl_effort ?? 7)
+                  : losslessLabel(j)) + ' · effort ' + (j.photo_jxl_effort ?? 7)
                 : 'Target savings ' + (j.photo_target_savings ?? '—') + '%' }}</dd>
+              @if (j.motion_note) {
+                <dt class="text-muted">Motion</dt><dd class="m-0">{{ j.motion_note }}</dd>
+              }
             } @else {
               <dt class="text-muted">Encoder</dt><dd class="m-0">{{ encoderDetail(j) }}</dd>
             }
